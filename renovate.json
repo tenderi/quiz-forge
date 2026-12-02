@@ -1,0 +1,14 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Maximum automation: every update (majors included) merges itself once CI passes, and a merge to main deploys. Lock file maintenance keeps transitive crates current too.",
+  "extends": ["config:recommended"],
+  "timezone": "Europe/Helsinki",
+  "automerge": true,
+  "automergeType": "pr",
+  "platformAutomerge": false,
+  "major": { "automerge": true },
+  "lockFileMaintenance": { "enabled": true, "automerge": true, "schedule": ["before 6am on monday"] },
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
+  "rebaseWhen": "behind-base-branch"
+}
