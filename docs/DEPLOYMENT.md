@@ -84,5 +84,13 @@ the author decides on.
 
 ## Upgrading
 
-Stop, replace the binary, start. Migrations run automatically; take a backup
-first.
+By hand: stop, replace the binary, start. Migrations run automatically; take a
+backup first.
+
+Automatically (how the reference instance runs): [Renovate](../renovate.json)
+merges dependency updates once [CI](../.github/workflows/ci.yml) passes, and
+[deploy.yml](../.github/workflows/deploy.yml) builds every green `main` and
+sends the binary to the host over SSH, with a key restricted to a receiver
+that backs up first, installs, checks the service stays up, and rolls back if
+not. Nothing host-specific lives in this repo: the host address and key are
+repository secrets (`DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS`, `DEPLOY_SSH_KEY`).
