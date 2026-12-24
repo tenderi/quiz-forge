@@ -120,8 +120,11 @@ async fn clear_wizard(app: &App, member_id: i64) -> Result<()> {
     Ok(())
 }
 
-fn wizard_msg(r: wizard::Reply) -> OutMessage {
-    OutMessage::text(r.html).with_buttons(r.buttons)
+/// The wizard's reply as messages, the one with the buttons last.
+fn wizard_msgs(chat: i64, r: wizard::Reply) -> Sends {
+    let mut out: Sends = r.before.into_iter().map(|h| text(chat, h)).collect();
+    out.push((chat, OutMessage::text(r.html).with_buttons(r.buttons)));
+    out
 }
 
 async fn start_wizard(app: &App, m: &Member, now: DateTime<Utc>) -> Result<OutMessage> {
@@ -132,7 +135,7 @@ async fn start_wizard(app: &App, m: &Member, now: DateTime<Utc>) -> Result<OutMe
         themes.first().map(String::as_str).unwrap_or("misc"),
     );
     save_wizard(app, m.id, &w, now).await?;
-    Ok(wizard_msg(r))
+    Ok(OutMessage::text(r.html).with_buttons(r.buttons))
 }
 
 async fn wizard_input(app: &App, m: &Member, input: Input, now: DateTime<Utc>) -> Result<Sends> {
@@ -148,11 +151,11 @@ async fn wizard_input(app: &App, m: &Member, input: Input, now: DateTime<Utc>) -
     match action {
         Action::None => {
             save_wizard(app, m.id, &w, now).await?;
-            Ok(vec![(chat, wizard_msg(r))])
+            Ok(wizard_msgs(chat, r))
         }
         Action::Cancel => {
             clear_wizard(app, m.id).await?;
-            Ok(vec![(chat, wizard_msg(r))])
+            Ok(wizard_msgs(chat, r))
         }
         Action::Submit { confirm_duplicates } => {
             let outcome = questions::submit(app, m, w.draft.clone(), confirm_duplicates, now).await;
@@ -195,7 +198,7 @@ async fn wizard_input(app: &App, m: &Member, input: Input, now: DateTime<Utc>) -
                 Err(e) => return Err(e),
             };
             save_wizard(app, m.id, &w2, now).await?;
-            Ok(vec![(chat, wizard_msg(msg))])
+            Ok(wizard_msgs(chat, msg))
         }
     }
 }
@@ -453,7 +456,10 @@ async fn command(
             let pick = u64::from_str_radix(&crate::service::random_token()[..12], 16).unwrap_or(0);
             let theme = (!arg.is_empty()).then_some(arg);
             match questions::random_accepted(app, &m, theme, pick, now).await? {
-                Some((id, c)) => Ok(vec![text(dm, cards::question_text(id, &c))]),
+                Some((id, c)) => Ok(cards::question_texts(id, &c)
+                    .into_iter()
+                    .map(|h| text(dm, h))
+                    .collect()),
                 None => Ok(vec![text(dm, "No accepted questions there yet.")]),
             }
         }

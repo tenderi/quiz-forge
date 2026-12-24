@@ -80,8 +80,8 @@ decline proposals on that question, provided they aren't the proposer.
 | `answer` | text | yes | Canonical answer. For `multi_part`, see `parts` |
 | `accepted_answers` | list[text] | no | Alternatives the host should accept ("JFK", "Kennedy") |
 | `choices` | list[text] | MC only | 3–6 options; `answer` must equal one of them |
-| `parts` | list[{prompt?, answer, points}] | multi_part only | "Name the five…", per-part points, partial credit |
-| `points` | int | yes (default 1) | For multi_part, the sum of the parts |
+| `parts` | list[{prompt?, answer, points, accepted_answers?, choices?, media?}] | multi_part; optional for multiple_choice, image and audio (§4.5) | "Name the five…", per-part points, partial credit |
+| `points` | int | yes (default 1) | With parts, their sum |
 | `media` | list[media_ref] | image/audio only | 1+ images or 1 audio clip (`start`/`end` seconds optional) |
 | `difficulty` | 1–5 | yes | 1 = everyone knows, 5 = specialist |
 | `theme` | ref → `themes` | yes | Curated list (geography, history, music, sport, science, film & TV, literature, food & drink, nature, pop culture, language, art, tech, misc). Members can add themes |
@@ -147,6 +147,31 @@ submitter and quote the offending prompt. The wizard or web form itself only sho
 the plain validation error ("yes/no questions aren't allowed"), so the
 public reaction stays in the group. Both go through the outbox with a dedupe key
 per `(version, rule)`, so a retry never posts twice.
+
+### 4.5 Sets
+
+A **set** is several related questions on one theme that belong together, such as
+three pictures of composers. It is *one* question with `parts`: one submission, one
+vote, one history, one slot in a quiz. Any kind can be a set except `text` (that's
+what `multi_part` is) and `tiebreaker` (it needs a single number).
+
+- **Inheritance:** whatever a part leaves out (prompt, choices, media) it takes
+  from the question. Three pictures can share "Who is this?", and three questions
+  can share one picture.
+  Shared choices that every part overrides are dropped.
+- **Rules:** a set has at least two parts, and each part is checked as the question
+  it would be on its own, house rules (§4.3) included. Errors name the part.
+- **Derived fields:** `points` is the sum of the parts and `answer` lists their
+  answers. The review agent can't correct a set's answer by proposal; it names the
+  part in its explanation instead.
+- **Numbering:** parts are lettered after the question: 3.2a, 3.2b, 3.2c.
+- **Input:** the web form offers three parts and can add more. In the bot, *Image
+  set* and *Audio set* take the files in order, then one answer per line; *Choice
+  set* takes the questions and answers, then the choices part by part.
+- **Long sets in Telegram:** when a question doesn't fit on its vote card or review
+  screen, it's posted in full, split between parts, and the message with the
+  buttons only sums it up. An edit that changes the text posts it again. A round's
+  media, text and card go out in order: a retry holds back what follows.
 
 ## 5. Workflow
 
@@ -258,6 +283,8 @@ grows past ~50k):
 - `a_sim` = exact match on normalized answers or any accepted answer → 1.0,
   otherwise trigram Jaccard
 - `score = 0.7·q_sim + 0.3·a_sim`
+- A set (§4.5) is also compared part by part, for parts with a prompt of their own.
+  Such a pair only counts when `a_sim = 1.0`, since part prompts can be fragments.
 
 | Band | Condition | Shown as |
 |---|---|---|
@@ -362,7 +389,8 @@ count = 7
 difficulty = [2, 4]
 ```
 
-A slot can set `count`, `kind`, `theme` (a name, or a `$variable` the fill binds
+A slot can set `count`, `kind`, `parts` (exactly this many; 0 for single
+questions only), `theme` (a name, or a `$variable` the fill binds
 to one theme for every slot of the round that uses it), `themes` (any of a list),
 `difficulty` (a number or a range), `tags_any`, `tags_none` and `language`.
 Tiebreakers only go into slots that ask for `kind = "tiebreaker"`.
@@ -410,12 +438,12 @@ All generated server-side from the frozen quiz, as HTML print views with
 - **Host sheet:** per round, each question's prompt, answer, accepted answers,
   points, host notes and fun fact, plus media thumbnails and audio timestamps.
 - **Player answer sheet:** per round, numbered blank lines (multi-part
-  questions get several), a team name box and points boxes.
+  questions and sets get one per part), a team name box and points boxes.
 - **Picture handout:** the image questions, numbered, with no answers. One page per
   team.
 - **Presenter view (web):** one question at a time, answers hidden until revealed,
   audio player inline. It's for projecting, not for players' devices.
-- **Answer-key CSV** for whoever does the marking.
+- **Answer-key CSV** for whoever does the marking. A set gets a row per part.
 
 ## 11. Architecture
 
@@ -583,4 +611,5 @@ glue that needs the live Telegram API, `main.rs` and the scheduler's loop.
 | 2026-10-21 | Templates are TOML. Theme groups are written as variables (`theme = "$a"`), one theme per variable per round, instead of separate group blocks |
 | 2026-10-22 | The group's question language is a stored setting (`/language`, web Settings); the `/add` wizard doesn't ask for it and offers a switch on the review screen |
 | 2026-10-21 | No `draft` status in the database: an unsubmitted question lives in the wizard or form until it passes the house rules |
+| 2026-12-24 | Sets are one question whose parts carry their own media, choices and answers, instead of a group linking separate questions: they're voted on, edited and placed in a quiz together, and no schema change is needed |
 | 2026-10-21 | Licence: MIT |

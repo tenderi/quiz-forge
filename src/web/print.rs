@@ -3,7 +3,7 @@
 
 use super::layout::stars;
 use super::{Viewer, WebResult};
-use crate::domain::model::{Kind, MediaKind};
+use crate::domain::model::{Content, Kind, MediaKind, MediaRef, part_letter};
 use crate::service::quizzes::{self, QuizView, SlotView};
 use crate::service::{App, AppError};
 use axum::Router;
@@ -53,6 +53,55 @@ fn number(v: &QuizView, s: &SlotView) -> String {
     format!("{}.{}", s.pos.0 + 1, s.pos.1 + 1)
 }
 
+fn choice_row(choices: &[String]) -> Markup {
+    html! {
+        @if !choices.is_empty() {
+            div { @for (i, ch) in choices.iter().enumerate() { (char::from(b'A' + i as u8)) ") " (ch) "   " } }
+        }
+    }
+}
+
+fn host_media(media: &[MediaRef]) -> Markup {
+    html! {
+        @for m in media {
+            @if m.kind == MediaKind::Audio {
+                div.small { "🎵 audio #" (m.media_id) @if let Some(st) = m.start_s { " from " (st) " s" } }
+            } @else {
+                img src={"/media/" (m.media_id)} alt="" style="max-height:30mm";
+            }
+        }
+    }
+}
+
+fn host_answers(c: &Content) -> Markup {
+    html! {
+        @if c.is_set() {
+            @for (i, p) in c.parts.iter().enumerate() {
+                div.part {
+                    b { (part_letter(i)) ") " } @if let Some(pp) = &p.prompt { (pp) " " }
+                    (choice_row(&p.choices))
+                    (host_media(&p.media))
+                    div.answer { "→ " (p.answer) " (" (p.points) " p)" }
+                    @if !p.accepted_answers.is_empty() { div.small { "Also accept: " (p.accepted_answers.join(", ")) } }
+                }
+            }
+        } @else if !c.parts.is_empty() {
+            div.answer { @for p in &c.parts { (p.answer) @for a in &p.accepted_answers { " / " (a) } " (" (p.points) ") · " } }
+        } @else {
+            div.answer { "→ " (c.answer) }
+        }
+    }
+}
+
+fn present_media(media: &[MediaRef]) -> Markup {
+    html! {
+        @for m in media {
+            @if m.kind == MediaKind::Image { img src={"/media/" (m.media_id)} alt=""; }
+            @else { audio controls src={"/media/" (m.media_id)} {} }
+        }
+    }
+}
+
 async fn host_sheet(State(app): State<App>, _v: Viewer, Path(id): Path<i64>) -> WebResult<Markup> {
     let v = frozen(&app, id).await?;
     Ok(sheet(
@@ -68,20 +117,10 @@ async fn host_sheet(State(app): State<App>, _v: Viewer, Path(id): Path<i64>) -> 
                             div.q {
                                 div { b { (number(&v, s)) " " } (c.prompt) " " span.muted.small { "(" (c.theme) ", " (stars(i64::from(c.difficulty))) ", " (c.points) " p)" } }
                                 @if c.kind == Kind::MultipleChoice {
-                                    div { @for (i, ch) in c.choices.iter().enumerate() { (char::from(b'A' + i as u8)) ") " (ch) "   " } }
+                                    (choice_row(&c.choices))
                                 }
-                                @for m in &c.media {
-                                    @if m.kind == MediaKind::Audio {
-                                        div.small { "🎵 audio #" (m.media_id) @if let Some(st) = m.start_s { " from " (st) " s" } }
-                                    } @else {
-                                        img src={"/media/" (m.media_id)} alt="" style="max-height:30mm";
-                                    }
-                                }
-                                @if c.kind == Kind::MultiPart {
-                                    div.answer { @for p in &c.parts { (p.answer) " (" (p.points) ") · " } }
-                                } @else {
-                                    div.answer { "→ " (c.answer) }
-                                }
+                                (host_media(&c.media))
+                                (host_answers(c))
                                 @if !c.accepted_answers.is_empty() { div.small { "Also accept: " (c.accepted_answers.join(", ")) } }
                                 @if !c.host_notes.is_empty() { div.small { "Note: " (c.host_notes) } }
                                 @if !c.fun_fact.is_empty() { div.small { "💡 " (c.fun_fact) } }
@@ -112,9 +151,10 @@ async fn answer_sheets(
                         div { "Team: ______________________   Points: ____ / " (round.slots.iter().filter_map(|s| s.content.as_ref()).map(|c| c.points).sum::<u32>()) }
                     }
                     @for s in &round.slots {
-                        @let lines = s.content.as_ref().map(|c| if c.kind == Kind::MultiPart { c.parts.len().max(1) } else { 1 }).unwrap_or(1);
+                        @let lines = s.content.as_ref().map(|c| c.parts.len().max(1)).unwrap_or(1);
+                        @let is_set = s.content.as_ref().is_some_and(Content::is_set);
                         @for i in 0..lines {
-                            div.line { b { @if i == 0 { (number(&v, s)) } } }
+                            div.line { b { @if is_set { (number(&v, s)) (part_letter(i)) } @else if i == 0 { (number(&v, s)) } } }
                         }
                     }
                 }
@@ -125,16 +165,19 @@ async fn answer_sheets(
 
 async fn pictures(State(app): State<App>, _v: Viewer, Path(id): Path<i64>) -> WebResult<Markup> {
     let v = frozen(&app, id).await?;
-    let pics: Vec<(&SlotView, i64)> = v
+    let pics: Vec<(String, i64)> = v
         .rounds
         .iter()
         .flat_map(|r| r.slots.iter())
         .filter_map(|s| s.content.as_ref().map(|c| (s, c)))
         .flat_map(|(s, c)| {
-            c.media
-                .iter()
-                .filter(|m| m.kind == MediaKind::Image)
-                .map(move |m| (s, m.media_id))
+            let n = number(&v, s);
+            c.all_media()
+                .filter(|(_, m)| m.kind == MediaKind::Image)
+                .map(move |(part, m)| {
+                    let letter = part.map(part_letter).unwrap_or_default();
+                    (format!("{n}{letter}"), m.media_id)
+                })
         })
         .collect();
     Ok(sheet(
@@ -144,8 +187,8 @@ async fn pictures(State(app): State<App>, _v: Viewer, Path(id): Path<i64>) -> We
             p.noprint { a href={"/quizzes/" (id)} { "← Back" } " · No answers on this page: hand one to each team." }
             @if pics.is_empty() { p { "This quiz has no picture questions." } }
             h1 { (v.quiz.name) }
-            @for (s, media_id) in &pics {
-                div.pic { b { (number(&v, s)) } img src={"/media/" (media_id)} alt=""; }
+            @for (n, media_id) in &pics {
+                div.pic { b { (n) } img src={"/media/" (media_id)} alt=""; }
             }
         },
     ))
@@ -182,13 +225,23 @@ async fn present(
             @if c.kind == Kind::MultipleChoice {
                 ol type="A" style="font-size:30px" { @for ch in &c.choices { li { (ch) } } }
             }
-            @for m in &c.media {
-                @if m.kind == MediaKind::Image { img src={"/media/" (m.media_id)} alt="" style="max-height:55vh;max-width:100%;margin-top:16px"; }
-                @else { audio controls src={"/media/" (m.media_id)} style="margin-top:16px" {} }
+            div.media { (present_media(&c.media)) }
+            @if c.is_set() {
+                div.parts {
+                    @for (i, p) in c.parts.iter().enumerate() {
+                        div {
+                            b { (part_letter(i)) ") " } @if let Some(pp) = &p.prompt { (pp) }
+                            @if !p.choices.is_empty() { ol type="A" { @for ch in &p.choices { li { (ch) } } } }
+                            div.media { (present_media(&p.media)) }
+                        }
+                    }
+                }
             }
             details {
                 summary { "Show answer" }
-                div.ans { (c.answer) }
+                @if c.is_set() {
+                    ol.ans type="a" { @for p in &c.parts { li { (p.answer) } } }
+                } @else { div.ans { (c.answer) } }
                 @if !c.fun_fact.is_empty() { p style="font-size:22px" { "💡 " (c.fun_fact) } }
             }
             div.nav {
@@ -213,30 +266,42 @@ pub fn csv(v: &QuizView) -> String {
     for round in &v.rounds {
         for s in &round.slots {
             if let Some(c) = &s.content {
-                let answer = if c.kind == Kind::MultiPart {
-                    c.parts
-                        .iter()
-                        .map(|p| p.answer.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                } else {
-                    c.answer.clone()
+                let mut push = |number: String, c: &Content, answer: String| {
+                    let row = [
+                        number,
+                        round.title.clone(),
+                        c.prompt.clone(),
+                        answer,
+                        c.accepted_answers.join("; "),
+                        c.points.to_string(),
+                    ];
+                    out.push_str(
+                        &row.iter()
+                            .map(|f| csv_field(f))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    out.push('\n');
                 };
-                let row = [
-                    number(v, s),
-                    round.title.clone(),
-                    c.prompt.clone(),
-                    answer,
-                    c.accepted_answers.join("; "),
-                    c.points.to_string(),
-                ];
-                out.push_str(
-                    &row.iter()
-                        .map(|f| csv_field(f))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-                out.push('\n');
+                if c.is_set() {
+                    // One row per line of the answer sheet.
+                    for i in 0..c.parts.len() {
+                        let mut p = c.part_view(i);
+                        // Those given for the whole set can be for any part.
+                        p.accepted_answers
+                            .extend(c.accepted_answers.iter().cloned());
+                        let answer = p.answer.clone();
+                        push(format!("{}{}", number(v, s), part_letter(i)), &p, answer);
+                    }
+                } else if !c.parts.is_empty() {
+                    let answers: Vec<&str> = c.parts.iter().map(|p| p.answer.as_str()).collect();
+                    let mut all = c.clone();
+                    all.accepted_answers
+                        .extend(c.parts.iter().flat_map(|p| p.accepted_answers.clone()));
+                    push(number(v, s), &all, answers.join("; "));
+                } else {
+                    push(number(v, s), c, c.answer.clone());
+                }
             }
         }
     }

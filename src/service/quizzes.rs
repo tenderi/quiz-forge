@@ -242,13 +242,15 @@ async fn load_cands(
         cands.push(Cand {
             question_id: qid,
             kind: c.kind,
+            parts: c.parts.len(),
             theme: c.theme.clone(),
             difficulty: c.difficulty,
             tags: c.tags.clone(),
             language: c.language.clone(),
             used: used.contains(&qid),
             spoiled: spoiled.contains(&qid),
-            dedupe: prepare(&c.prompt, &answers, &c.language),
+            dedupe: prepare(&c.prompt, &answers, &c.language)
+                .with_parts(&c.part_questions(), &c.language),
         });
         contents.insert(qid, c);
     }

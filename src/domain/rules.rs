@@ -30,7 +30,9 @@ pub enum RuleError {
     YesNo,
     NumericOutsideTiebreaker,
     TiebreakerNotNumeric,
-    ChoiceCount { count: usize },
+    ChoiceCount {
+        count: usize,
+    },
     DuplicateChoices,
     AnswerNotAChoice,
     ChoicesOnlyForMultipleChoice,
@@ -41,9 +43,23 @@ pub enum RuleError {
     AudioRequired,
     WrongMediaKind,
     MediaNotAllowed,
+    /// Something wrong with one part of a set; `n` counts from 1.
+    Part {
+        n: usize,
+        error: Box<RuleError>,
+    },
 }
 
 impl RuleError {
+    /// Whether attaching a file would fix it.
+    pub fn is_missing_file(&self) -> bool {
+        match self {
+            RuleError::ImageRequired | RuleError::AudioRequired => true,
+            RuleError::Part { error, .. } => error.is_missing_file(),
+            _ => false,
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             RuleError::EmptyPrompt => "The question text is empty.".into(),
@@ -71,7 +87,10 @@ impl RuleError {
                 "Multiple choice is text only; make picture questions open-answer.".into()
             }
             RuleError::TooFewParts => "A multi-part question needs at least two parts.".into(),
-            RuleError::PartsOnlyForMultiPart => "Only multi-part questions have parts.".into(),
+            RuleError::PartsOnlyForMultiPart => {
+                "Text and tiebreaker questions can't have parts; use the multi-part kind.".into()
+            }
+            RuleError::Part { n, error } => format!("Part {n}: {}", error.message()),
             RuleError::ImageRequired => "An image question needs at least one image.".into(),
             RuleError::AudioRequired => "An audio question needs exactly one audio clip.".into(),
             RuleError::WrongMediaKind => "The attached media doesn't match the question kind.".into(),
@@ -144,6 +163,12 @@ fn is_digits(t: &str) -> bool {
 /// Classifies an answer given its question. See DESIGN.md §4.3 for the rules;
 /// they're heuristics on purpose, and the AI pass catches what they miss.
 pub fn classify_answer(prompt: &str, answer: &str) -> AnswerClass {
+    classify_asked(&[prompt], answer)
+}
+
+/// The same for a question asked in several texts, like a set's shared
+/// question and a part's own.
+fn classify_asked(prompts: &[&str], answer: &str) -> AnswerClass {
     let c = &*C;
     let norm = normalize(answer);
     if c.yes_no.contains(&norm) {
@@ -156,9 +181,14 @@ pub fn classify_answer(prompt: &str, answer: &str) -> AnswerClass {
     if toks.is_empty() {
         return AnswerClass::Plain;
     }
-    let lower_prompt = prompt.to_lowercase();
-    let asks_year = c.year_prompt.iter().any(|r| r.is_match(&lower_prompt));
-    let asks_quantity = c.quantity_prompt.iter().any(|r| r.is_match(&lower_prompt));
+    let prompts: Vec<String> = prompts.iter().map(|p| p.to_lowercase()).collect();
+    let asks = |patterns: &[Regex]| {
+        patterns
+            .iter()
+            .any(|r| prompts.iter().any(|p| r.is_match(p)))
+    };
+    let asks_year = asks(&c.year_prompt);
+    let asks_quantity = asks(&c.quantity_prompt);
 
     let has_digits = toks.iter().any(|t| t.chars().any(|ch| ch.is_ascii_digit()));
     if has_digits && toks.len() <= 4 && toks.iter().any(|t| c.era.contains(*t)) {
@@ -235,8 +265,78 @@ pub fn language_ok(lang: &str) -> bool {
         && lang.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
+/// Errors about fields that a set's parts share, reported once for the set.
+fn is_shared(e: &RuleError) -> bool {
+    matches!(
+        e,
+        RuleError::EmptyPrompt
+            | RuleError::BadDifficulty
+            | RuleError::MissingTheme
+            | RuleError::BadLanguage
+    )
+}
+
+/// A set follows the rules of its kind part by part, each part checked as the
+/// question it would be on its own.
+fn check_set(c: &Content) -> RuleReport {
+    let mut errors: Vec<RuleError> = Vec::new();
+    let mut reactions = Vec::new();
+    let mut classes = Vec::new();
+    if c.parts.len() < 2 {
+        errors.push(RuleError::TooFewParts);
+    }
+    for i in 0..c.parts.len() {
+        let r = check_one(&c.part_view(i), &c.prompt);
+        for e in r.errors {
+            if !is_shared(&e) {
+                errors.push(RuleError::Part {
+                    n: i + 1,
+                    error: Box::new(e),
+                });
+            } else if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
+        for x in r.reactions {
+            if !reactions.contains(&x) {
+                reactions.push(x);
+            }
+        }
+        classes.push(r.answer_class);
+    }
+    if c.prompt.is_empty() && !errors.contains(&RuleError::EmptyPrompt) {
+        errors.push(RuleError::EmptyPrompt);
+    }
+    // Shared media that every part overrides is still shown, so check it too.
+    let want = if c.kind == Kind::Audio {
+        MediaKind::Audio
+    } else {
+        MediaKind::Image
+    };
+    if c.kind != Kind::MultipleChoice && c.media.iter().any(|m| m.kind != want) {
+        errors.push(RuleError::WrongMediaKind);
+    }
+    let answer_class = [AnswerClass::YesNo, AnswerClass::Numeric, AnswerClass::Year]
+        .into_iter()
+        .find(|k| classes.contains(k))
+        .unwrap_or(AnswerClass::Plain);
+    RuleReport {
+        answer_class,
+        errors,
+        reactions,
+    }
+}
+
 /// Runs every house rule. Expects [`Content::normalized`] input.
 pub fn check(c: &Content) -> RuleReport {
+    if c.is_set() {
+        return check_set(c);
+    }
+    check_one(c, "")
+}
+
+/// Checks a single question, or a part along with the question it's `under`.
+fn check_one(c: &Content, under: &str) -> RuleReport {
     let mut errors = Vec::new();
     if c.prompt.is_empty() {
         errors.push(RuleError::EmptyPrompt);
@@ -283,6 +383,23 @@ pub fn check(c: &Content) -> RuleReport {
         if c.parts.len() < 2 {
             errors.push(RuleError::TooFewParts);
         }
+        for (i, p) in c.parts.iter().enumerate() {
+            let mut bad = |error| {
+                errors.push(RuleError::Part {
+                    n: i + 1,
+                    error: Box::new(error),
+                });
+            };
+            if p.answer.is_empty() {
+                bad(RuleError::EmptyAnswer);
+            }
+            if !p.choices.is_empty() {
+                bad(RuleError::ChoicesOnlyForMultipleChoice);
+            }
+            if !p.media.is_empty() {
+                bad(RuleError::MediaNotAllowed);
+            }
+        }
     } else if !c.parts.is_empty() {
         errors.push(RuleError::PartsOnlyForMultiPart);
     }
@@ -310,7 +427,7 @@ pub fn check(c: &Content) -> RuleReport {
     }
 
     // The two house rules proper.
-    let mut class = classify_answer(&c.prompt, &c.answer);
+    let mut class = classify_asked(&[under, &c.prompt], &c.answer);
     if c.kind == Kind::MultipleChoice {
         let yn = c
             .choices
@@ -521,6 +638,7 @@ mod tests {
             prompt: None,
             answer: "x".into(),
             points: 1,
+            ..Default::default()
         }];
         let e = check(&c).errors;
         assert!(e.contains(&RuleError::ChoicesOnlyForMultipleChoice));
@@ -536,11 +654,13 @@ mod tests {
                 prompt: None,
                 answer: "Helsinki".into(),
                 points: 1,
+                ..Default::default()
             },
             Part {
                 prompt: None,
                 answer: "Oslo".into(),
                 points: 1,
+                ..Default::default()
             },
         ];
         let c = c.normalized();
@@ -587,6 +707,154 @@ mod tests {
         assert_eq!(check(&c).errors, vec![RuleError::MediaNotAllowed]);
     }
 
+    fn set_of(kind: Kind, parts: Vec<Part>) -> Content {
+        let mut c = Content::text("Name these", "", "music", "en");
+        c.kind = kind;
+        c.parts = parts;
+        c.normalized()
+    }
+
+    fn part(answer: &str, media: Option<(i64, MediaKind)>) -> Part {
+        Part {
+            answer: answer.into(),
+            points: 1,
+            media: media
+                .into_iter()
+                .map(|(media_id, kind)| MediaRef {
+                    media_id,
+                    kind,
+                    start_s: None,
+                    end_s: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn in_part(n: usize, e: RuleError) -> RuleError {
+        RuleError::Part {
+            n,
+            error: Box::new(e),
+        }
+    }
+
+    #[test]
+    fn image_and_audio_sets_check_every_part() {
+        for (kind, mk, missing) in [
+            (Kind::Image, MediaKind::Image, RuleError::ImageRequired),
+            (Kind::Audio, MediaKind::Audio, RuleError::AudioRequired),
+        ] {
+            let mut c = set_of(
+                kind,
+                vec![
+                    part("Sibelius", Some((1, mk))),
+                    part("Merikanto", Some((2, mk))),
+                    part("Saariaho", None),
+                ],
+            );
+            assert_eq!(check(&c).errors, vec![in_part(3, missing)]);
+            // one shared file is enough for the parts that bring none
+            c.media = part("", Some((9, mk))).media;
+            assert!(check(&c).ok());
+            c.media = vec![];
+            c.parts.truncate(1);
+            assert_eq!(check(&c).errors, vec![RuleError::TooFewParts]);
+        }
+        let img = Some((1, MediaKind::Image));
+        let mut c = set_of(Kind::Image, vec![part("A", img), part("", img)]);
+        assert_eq!(check(&c).errors, vec![in_part(2, RuleError::EmptyAnswer)]);
+        c.parts[1].answer = "B".into();
+        c.media = part("", Some((9, MediaKind::Audio))).media;
+        assert_eq!(check(&c).errors, vec![RuleError::WrongMediaKind]);
+    }
+
+    #[test]
+    fn house_rules_apply_inside_sets() {
+        let img = Some((1, MediaKind::Image));
+        let mut c = set_of(
+            Kind::Image,
+            vec![part("Yes", img), part("42", img), part("Oslo", img)],
+        );
+        c.theme.clear();
+        let r = check(&c);
+        assert_eq!(
+            r.errors,
+            vec![
+                RuleError::MissingTheme,
+                in_part(1, RuleError::YesNo),
+                in_part(2, RuleError::NumericOutsideTiebreaker),
+            ]
+        );
+        assert_eq!(r.reactions, vec![Reaction::Shame, Reaction::Boo]);
+        assert_eq!(r.answer_class, AnswerClass::YesNo);
+    }
+
+    #[test]
+    fn parts_are_judged_by_the_shared_question_too() {
+        let img = Some((1, MediaKind::Image));
+        let mut c = set_of(Kind::Image, vec![part("1889", img), part("1859", img)]);
+        c.parts[0].prompt = Some("Eiffel Tower".into());
+        c.prompt = "In which year was this built?".into();
+        let r = check(&c);
+        assert!(r.ok(), "{r:?}");
+        assert_eq!(r.reactions, vec![Reaction::Boo]);
+        c.prompt = "How many legs?".into();
+        c.parts[0] = part("eight", img);
+        c.parts[0].prompt = Some("Spider".into());
+        c.parts[1] = part("Oslo", img);
+        assert_eq!(
+            check(&c).errors,
+            vec![in_part(1, RuleError::NumericOutsideTiebreaker)]
+        );
+    }
+
+    #[test]
+    fn multiple_choice_sets_and_kinds_without_sets() {
+        let abc = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let mut c = set_of(
+            Kind::MultipleChoice,
+            vec![part("Oslo", None), part("Riga", None)],
+        );
+        c.parts[0].choices = abc("Oslo Bergen Moss");
+        assert_eq!(
+            check(&c).errors,
+            vec![
+                in_part(2, RuleError::ChoiceCount { count: 0 }),
+                in_part(2, RuleError::AnswerNotAChoice),
+            ]
+        );
+        c.choices = abc("Riga Tallinn Vilnius");
+        assert!(check(&c).ok(), "shared choices fill in");
+        // a shared list is checked through the part that uses it…
+        c.choices = abc("Yes No");
+        assert!(check(&c).errors.contains(&in_part(2, RuleError::YesNo)));
+        // …and dropped when none does, so nobody sees it
+        c.parts[1].choices = abc("Riga Tallinn Vilnius");
+        let c = c.normalized();
+        assert!(c.choices.is_empty());
+        assert!(check(&c).ok());
+
+        for kind in [Kind::Text, Kind::Tiebreaker] {
+            let c = set_of(kind, vec![part("Oslo", None), part("Riga", None)]);
+            assert!(check(&c).errors.contains(&RuleError::PartsOnlyForMultiPart));
+        }
+        let mut c = set_of(
+            Kind::MultiPart,
+            vec![
+                part("Oslo", Some((1, MediaKind::Image))),
+                part("Riga", None),
+            ],
+        );
+        c.parts[1].choices = abc("a b c");
+        assert_eq!(
+            check(&c).errors,
+            vec![
+                in_part(1, RuleError::MediaNotAllowed),
+                in_part(2, RuleError::ChoicesOnlyForMultipleChoice),
+            ]
+        );
+    }
+
     #[test]
     fn basic_field_errors() {
         let mut c = Content::text("", "", "", "").normalized();
@@ -630,6 +898,10 @@ mod tests {
             RuleError::AudioRequired,
             RuleError::WrongMediaKind,
             RuleError::MediaNotAllowed,
+            RuleError::Part {
+                n: 2,
+                error: Box::new(RuleError::EmptyAnswer),
+            },
         ];
         for e in all {
             assert!(e.message().ends_with('.'), "{e:?}");

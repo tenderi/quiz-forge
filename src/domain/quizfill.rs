@@ -64,6 +64,9 @@ pub struct SlotSpec {
     pub count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
+    /// Exactly this many parts; 0 asks for single questions only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<usize>,
     /// A theme name, or `$name` for "one theme, chosen by the fill, shared by
     /// every slot of this round that uses `$name`".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +204,8 @@ impl Template {
 pub struct Cand {
     pub question_id: i64,
     pub kind: Kind,
+    /// How many parts it has; 0 for a single question.
+    pub parts: usize,
     pub theme: String,
     pub difficulty: u8,
     pub tags: Vec<String>,
@@ -257,6 +262,9 @@ impl<'a> Filler<'a> {
             }
         } else if c.kind == Kind::Tiebreaker {
             // Tiebreakers only go where the template asks for one.
+            return false;
+        }
+        if s.parts.is_some_and(|n| n != c.parts) {
             return false;
         }
         match (theme, &s.theme) {
@@ -338,6 +346,11 @@ impl<'a> Filler<'a> {
             let mut parts = Vec::new();
             if let Some(k) = s.kind {
                 parts.push(format!("kind {}", k.label().to_lowercase()));
+            }
+            match s.parts {
+                Some(0) => parts.push("no parts".to_string()),
+                Some(n) => parts.push(format!("{n} parts")),
+                None => {}
             }
             if let Some(t) = theme.or(s.theme.as_deref()) {
                 parts.push(format!("theme “{t}”"));
@@ -581,6 +594,7 @@ mod tests {
         Cand {
             question_id: id,
             kind,
+            parts: 0,
             theme: theme.into(),
             difficulty,
             tags: vec![],
@@ -627,6 +641,39 @@ mod tests {
         [[round.slot]]
         kind = "tiebreaker"
     "#;
+
+    #[test]
+    fn slots_can_ask_for_sets_or_singles() {
+        let mut bank: Vec<Cand> = (1..=4).map(|i| cand(i, Kind::Image, "music", 3)).collect();
+        bank[2].parts = 3;
+        let t = tpl(r#"
+            name = "Sets"
+            [[round]]
+            title = "Pictures"
+            [[round.slot]]
+            kind = "image"
+            parts = 3
+            [[round.slot]]
+            count = 3
+            kind = "image"
+            parts = 0
+            [[round.slot]]
+            kind = "image"
+            parts = 5
+        "#);
+        let f = fill(&t, &bank, "s", &BTreeMap::new());
+        let r = &f.rounds[0];
+        assert_eq!(r[0].question_id, Some(3));
+        assert!(
+            r[1..4]
+                .iter()
+                .all(|s| s.question_id.is_some_and(|q| q != 3))
+        );
+        assert_eq!(
+            r[4].empty_reason.as_deref(),
+            Some("No accepted questions with kind image, 5 parts")
+        );
+    }
 
     #[test]
     fn example_template_parses() {

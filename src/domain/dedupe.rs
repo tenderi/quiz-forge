@@ -34,6 +34,10 @@ pub struct Candidate {
     pub language: String,
     pub prompt: String,
     pub answers: Vec<String>,
+    /// A set's own questions; see [`Content::part_questions`].
+    ///
+    /// [`Content::part_questions`]: super::model::Content::part_questions
+    pub parts: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +55,20 @@ pub struct Match {
 pub struct Prepared {
     pub prompt: String,
     pub answers: Vec<String>,
+    pub parts: Vec<Prepared>,
+}
+
+impl Prepared {
+    /// Adds a set's own questions, so each is compared as well.
+    pub fn with_parts(mut self, parts: &[(String, Vec<String>)], language: &str) -> Prepared {
+        self.parts = parts
+            .iter()
+            .map(|(p, a)| prepare(p, a, language))
+            // "Who is this?" is all stopwords and would match anything like it
+            .filter(|p| !p.prompt.is_empty())
+            .collect();
+        self
+    }
 }
 
 pub fn prepare(prompt: &str, answers: &[String], language: &str) -> Prepared {
@@ -61,11 +79,30 @@ pub fn prepare(prompt: &str, answers: &[String], language: &str) -> Prepared {
             .map(|a| normalize(a))
             .filter(|a| !a.is_empty())
             .collect(),
+        parts: vec![],
     }
 }
 
-/// (q_sim, a_sim, score) between two prepared questions.
+/// (q_sim, a_sim, score) between two prepared questions: the questions as a
+/// whole, or the closest pair of parts. Part prompts can be mere fragments
+/// ("And this one?"), so a pair only counts when the answers match exactly.
 pub fn compare(a: &Prepared, b: &Prepared) -> (f64, f64, f64) {
+    let mut best = compare_one(a, b);
+    let rank = |x: (f64, f64, f64)| (band(x.0, x.1, x.2).is_some(), x.2);
+    let pairs = std::iter::once(a)
+        .chain(&a.parts)
+        .flat_map(|x| std::iter::once(b).chain(&b.parts).map(move |y| (x, y)))
+        .skip(1); // the whole questions, compared above
+    for (x, y) in pairs {
+        let r = compare_one(x, y);
+        if r.1 >= 1.0 && rank(r) > rank(best) {
+            best = r;
+        }
+    }
+    best
+}
+
+fn compare_one(a: &Prepared, b: &Prepared) -> (f64, f64, f64) {
     let q_sim = trigram_similarity(&a.prompt, &b.prompt);
     let exact = a.answers.iter().any(|x| b.answers.contains(x));
     let a_sim = if exact {
@@ -101,20 +138,18 @@ pub fn likely_duplicates(a: &Prepared, b: &Prepared) -> bool {
 /// Every candidate in a band, best first; ties by question id. `exclude` is the
 /// question being edited, which shouldn't match itself.
 pub fn find_similar(
-    prompt: &str,
-    answers: &[String],
-    language: &str,
+    me: &Prepared,
     candidates: &[Candidate],
     exclude: Option<i64>,
     limit: usize,
 ) -> Vec<Match> {
-    let me = prepare(prompt, answers, language);
     let mut out: Vec<Match> = candidates
         .iter()
         .filter(|c| Some(c.question_id) != exclude)
         .filter_map(|c| {
-            let other = prepare(&c.prompt, &c.answers, &c.language);
-            let (q_sim, a_sim, score) = compare(&me, &other);
+            let other =
+                prepare(&c.prompt, &c.answers, &c.language).with_parts(&c.parts, &c.language);
+            let (q_sim, a_sim, score) = compare(me, &other);
             band(q_sim, a_sim, score).map(|band| Match {
                 question_id: c.question_id,
                 status: c.status.clone(),
@@ -149,6 +184,7 @@ mod tests {
             language: "en".into(),
             prompt: prompt.into(),
             answers: vec![answer.into()],
+            parts: vec![],
         }
     }
 
@@ -162,11 +198,37 @@ mod tests {
     }
 
     #[test]
+    fn a_question_reused_inside_a_set_is_found_both_ways() {
+        let q = |p: &str, a: &str| (p.to_string(), vec![a.to_string()]);
+        let parts = [
+            q("Which city hosted the 1952 Summer Olympics?", "Helsinki"),
+            q("And this one?", "Oslo"),
+        ];
+        let set = prepare("Nordic trivia", &["Helsinki, Oslo".into()], "en");
+        let m = find_similar(&set.clone().with_parts(&parts, "en"), &bank(), None, 10);
+        assert_eq!((m[0].question_id, m[0].band), (2, Band::LikelyDuplicate));
+
+        let mut c = cand(5, "Nordic trivia", "Helsinki, Oslo");
+        c.parts = parts.to_vec();
+        let single = prepare(&parts[0].0, &parts[0].1, "en");
+        let m = find_similar(&single, &[c], None, 10);
+        assert_eq!(m[0].band, Band::LikelyDuplicate);
+
+        // the same fragment with another answer isn't a duplicate
+        let mut other = cand(6, "Famous painters", "Munch");
+        other.parts = vec![q("And this one?", "Munch")];
+        let m = find_similar(&set.with_parts(&parts, "en"), &[other], None, 10);
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
     fn exact_rewording_is_likely_duplicate() {
         let m = find_similar(
-            "What's the capital city of Finland?",
-            &["Helsinki".into()],
-            "en",
+            &prepare(
+                "What's the capital city of Finland?",
+                &["Helsinki".into()],
+                "en",
+            ),
             &bank(),
             None,
             10,
@@ -179,9 +241,11 @@ mod tests {
     #[test]
     fn same_answer_different_question_is_flagged() {
         let m = find_similar(
-            "Which Finnish city hosted the Olympic Games?",
-            &["Helsinki".into()],
-            "en",
+            &prepare(
+                "Which Finnish city hosted the Olympic Games?",
+                &["Helsinki".into()],
+                "en",
+            ),
             &bank(),
             None,
             10,
@@ -193,9 +257,11 @@ mod tests {
         );
         // same answer but an unrelated prompt is not worth a warning
         let far = find_similar(
-            "Which city is home to the Olympic Stadium designed by Lindegren?",
-            &["Helsinki".into()],
-            "en",
+            &prepare(
+                "Which city is home to the Olympic Stadium designed by Lindegren?",
+                &["Helsinki".into()],
+                "en",
+            ),
             &bank(),
             None,
             10,
@@ -219,9 +285,7 @@ mod tests {
     #[test]
     fn unrelated_question_matches_nothing() {
         let m = find_similar(
-            "Which planet has the most moons?",
-            &["Saturn".into()],
-            "en",
+            &prepare("Which planet has the most moons?", &["Saturn".into()], "en"),
             &bank(),
             None,
             10,
@@ -234,9 +298,11 @@ mod tests {
         let mut b = bank();
         b.push(cand(9, "What is the capital of Finland?", "Helsinki"));
         let m = find_similar(
-            "What is the capital of Finland?",
-            &["Helsinki".into()],
-            "en",
+            &prepare(
+                "What is the capital of Finland?",
+                &["Helsinki".into()],
+                "en",
+            ),
             &b,
             Some(1),
             1,
@@ -244,9 +310,11 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].question_id, 9);
         let all = find_similar(
-            "What is the capital of Finland?",
-            &["Helsinki".into()],
-            "en",
+            &prepare(
+                "What is the capital of Finland?",
+                &["Helsinki".into()],
+                "en",
+            ),
             &b,
             None,
             10,

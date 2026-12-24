@@ -4,7 +4,9 @@
 use super::layout::{self, Nav, changes_table, content_view, page, status_badge};
 use super::{Viewer, WebError, WebResult, go, with_notice};
 use crate::domain::dedupe::{Band, Match};
-use crate::domain::model::{Content, Kind, MediaKind, MediaRef, Patch, format_parts, parse_parts};
+use crate::domain::model::{
+    Content, Kind, MediaKind, MediaRef, Part, Patch, format_parts, parse_parts,
+};
 use crate::domain::rules::RuleReport;
 use crate::domain::voting::Vote;
 use crate::service::questions::{self, DecideOutcome, EditOutcome, Filter, SubmitOutcome};
@@ -22,6 +24,7 @@ pub fn routes() -> Router<App> {
         .route("/questions", get(list).post(create))
         .route("/questions/new", get(new_form))
         .route("/questions/check", post(check))
+        .route("/questions/part", get(new_part))
         .route("/questions/{id}", get(detail))
         .route("/questions/{id}/edit", get(edit_form).post(edit))
         .route("/questions/{id}/vote", post(vote))
@@ -265,8 +268,25 @@ async fn list(State(app): State<App>, v: Viewer, Query(q): Query<ListQ>) -> WebR
 
 // ---------------------------------------------------------------- forms
 
+/// How many empty parts the form offers. More can be added.
+pub const SET_SIZE: usize = 3;
+
+/// One part of a set, as filled in on the form.
+#[derive(Debug, Default)]
+struct PartForm {
+    prompt: String,
+    answer: String,
+    accepted: String,
+    choices: String,
+    points: String,
+    media: Vec<String>,
+    files: Vec<Vec<u8>>,
+}
+
 #[derive(Debug, Default)]
 struct QForm {
+    /// Set parts, in page order.
+    set: Vec<PartForm>,
     kind: String,
     prompt: String,
     answer: String,
@@ -289,21 +309,59 @@ struct QForm {
     files: Vec<Vec<u8>>,
 }
 
-async fn read_form(mut mp: Multipart) -> Result<QForm, WebError> {
+/// Reads the form, keeping at most `limit` bytes. A form over it is still read
+/// to the end, since browsers don't show an answer sent before that.
+async fn read_form(mut mp: Multipart, limit: usize) -> Result<QForm, WebError> {
     let bad = |e: axum::extract::multipart::MultipartError| {
         WebError(AppError::Invalid(format!("Couldn't read the form: {e}")))
     };
     let mut f = QForm::default();
-    while let Some(field) = mp.next_field().await.map_err(bad)? {
+    let (mut room, mut over) = (limit, false);
+    while let Some(mut field) = mp.next_field().await.map_err(bad)? {
         let name = field.name().unwrap_or("").to_string();
-        if name == "files" {
-            let bytes = field.bytes().await.map_err(bad)?;
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = field.chunk().await.map_err(bad)? {
+            over |= chunk.len() > room;
+            if over {
+                bytes = Vec::new();
+            } else {
+                room -= chunk.len();
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        if over {
+            continue;
+        }
+        if name == "files" || name == "part_files" {
             if !bytes.is_empty() {
-                f.files.push(bytes.to_vec());
+                let files = match f.set.last_mut() {
+                    Some(p) if name == "part_files" => &mut p.files,
+                    _ => &mut f.files,
+                };
+                files.push(bytes);
             }
             continue;
         }
-        let val = field.text().await.map_err(bad)?;
+        let val = String::from_utf8_lossy(&bytes).into_owned();
+        // Each part starts with a `part` marker; its fields follow in page order.
+        if name == "part" {
+            f.set.push(PartForm::default());
+            continue;
+        }
+        if let Some(key) = name.strip_prefix("part_") {
+            if let Some(p) = f.set.last_mut() {
+                match key {
+                    "prompt" => p.prompt = val,
+                    "answer" => p.answer = val,
+                    "accepted" => p.accepted = val,
+                    "choices" => p.choices = val,
+                    "points" => p.points = val,
+                    "media" => p.media.push(val),
+                    _ => {}
+                }
+            }
+            continue;
+        }
         match name.as_str() {
             "kind" => f.kind = val,
             "prompt" => f.prompt = val,
@@ -327,7 +385,31 @@ async fn read_form(mut mp: Multipart) -> Result<QForm, WebError> {
             _ => {}
         }
     }
+    if over {
+        return Err(WebError(AppError::Invalid(format!(
+            "These files are too big to send together (max {} MB in one go). Pick smaller ones, or save the question with some of them and add the rest by editing it.",
+            limit / 1024 / 1024
+        ))));
+    }
     Ok(f)
+}
+
+/// Shows a problem at the top of the form instead of replacing the page, so
+/// nothing typed or picked is lost.
+fn keep_form(headers: &HeaderMap, r: WebResult<Response>) -> WebResult<Response> {
+    match r {
+        Err(WebError(AppError::Invalid(why))) if super::is_htmx(headers) => Ok((
+            StatusCode::BAD_REQUEST,
+            [
+                ("hx-retarget", "#feedback"),
+                ("hx-reswap", "innerHTML show:window:top"),
+                ("hx-push-url", "false"),
+            ],
+            html! { div.errors { (why) } },
+        )
+            .into_response()),
+        r => r,
+    }
 }
 
 fn lines(s: &str) -> Vec<String> {
@@ -335,6 +417,14 @@ fn lines(s: &str) -> Vec<String> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect()
+}
+
+fn media_value(id: i64, kind: MediaKind) -> String {
+    let kind = match kind {
+        MediaKind::Audio => "audio",
+        MediaKind::Image => "image",
+    };
+    format!("{id}:{kind}")
 }
 
 fn media_refs(values: &[String]) -> Vec<MediaRef> {
@@ -364,6 +454,19 @@ impl QForm {
         } else {
             questions::normalize_theme(&self.new_theme)
         };
+        let mut parts = if kind == Kind::MultiPart {
+            parse_parts(&self.parts)
+        } else {
+            vec![]
+        };
+        parts.extend(self.set.iter().map(|p| Part {
+            prompt: Some(p.prompt.clone()),
+            answer: p.answer.clone(),
+            points: p.points.trim().parse().unwrap_or(1),
+            accepted_answers: lines(&p.accepted),
+            choices: lines(&p.choices),
+            media: media_refs(&p.media),
+        }));
         Content {
             kind,
             prompt: self.prompt.clone(),
@@ -374,11 +477,7 @@ impl QForm {
             } else {
                 vec![]
             },
-            parts: if kind == Kind::MultiPart {
-                parse_parts(&self.parts)
-            } else {
-                vec![]
-            },
+            parts,
             points: self.points.trim().parse().unwrap_or(1),
             media: media_refs(&self.media),
             difficulty: self.difficulty.trim().parse().unwrap_or(3),
@@ -398,25 +497,31 @@ impl QForm {
     }
 }
 
-/// Stores uploaded files and adds them to the content.
-async fn attach_uploads(
-    app: &App,
-    f: &QForm,
-    by: i64,
-    mut c: Content,
-) -> Result<Content, WebError> {
-    for bytes in &f.files {
-        let m = media::store(app, bytes, by, app.now()).await?;
-        if !c.media.iter().any(|x| x.media_id == m.id) {
-            c.media.push(MediaRef {
-                media_id: m.id,
-                kind: m.media_kind(),
-                start_s: None,
-                end_s: None,
-            });
+impl QForm {
+    /// Every file list of the form with the media list it ends up in: the
+    /// question's own, then each part's.
+    fn uploads(&mut self) -> impl Iterator<Item = (Vec<Vec<u8>>, &mut Vec<String>)> {
+        std::iter::once((std::mem::take(&mut self.files), &mut self.media)).chain(
+            self.set
+                .iter_mut()
+                .map(|p| (std::mem::take(&mut p.files), &mut p.media)),
+        )
+    }
+}
+
+/// Stores uploaded files and attaches them to the question or part they were
+/// picked for.
+async fn store_uploads(app: &App, f: &mut QForm, by: i64) -> Result<(), WebError> {
+    for (files, media) in f.uploads() {
+        for bytes in &files {
+            let m = media::store(app, bytes, by, app.now()).await?;
+            let value = media_value(m.id, m.media_kind());
+            if !media.contains(&value) {
+                media.push(value);
+            }
         }
     }
-    Ok(c)
+    Ok(())
 }
 
 async fn ensure_theme(app: &App, f: &QForm, by: i64) -> Result<(), WebError> {
@@ -453,6 +558,64 @@ fn feedback(report: Option<&RuleReport>, dups: &[Match]) -> Markup {
     }
 }
 
+/// Attached files as ticked boxes; unticking one removes it.
+fn media_boxes(name: &str, media: &[MediaRef]) -> Markup {
+    html! {
+        @if !media.is_empty() {
+            fieldset {
+                legend { "Attached media (untick to remove)" }
+                @for m in media {
+                    label.row style="font-weight:400" {
+                        input type="checkbox" name=(name) value=(media_value(m.media_id, m.kind)) checked;
+                        @if m.kind == MediaKind::Image { img src={"/media/" (m.media_id)} alt="" style="max-height:80px"; } @else { "Audio #" (m.media_id) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn part_fields(p: &Part) -> Markup {
+    html! {
+        fieldset.part.stack {
+            input type="hidden" name="part" value="1";
+            div.grid2 {
+                label { "Answer" input type="text" name="part_answer" value=(p.answer); }
+                label { "Image or audio" input type="file" name="part_files" multiple accept="image/*,audio/*"; }
+            }
+            (media_boxes("part_media", &p.media))
+            label { "Its own question" span.hint { "Empty: the question above is asked of every part." } input type="text" name="part_prompt" value=(p.prompt.as_deref().unwrap_or("")); }
+            details open[!p.choices.is_empty() || !p.accepted_answers.is_empty() || p.points != 1] {
+                summary { "Choices, other answers, points" }
+                div.grid2 {
+                    label { "Choices" span.hint { "Multiple choice only, one per line." } textarea name="part_choices" { (p.choices.join("\n")) } }
+                    label { "Also accepted" span.hint { "One per line." } textarea name="part_accepted" { (p.accepted_answers.join("\n")) } }
+                    label { "Points" input type="number" name="part_points" min="1" value=(p.points); }
+                }
+            }
+        }
+    }
+}
+
+fn empty_part() -> Part {
+    Part {
+        points: 1,
+        ..Default::default()
+    }
+}
+
+async fn new_part(_v: Viewer) -> Markup {
+    part_fields(&empty_part())
+}
+
+/// Whether the parts need the full part fields. Plain multi-part questions fit
+/// in the one-line-per-part box.
+fn uses_part_fields(c: &Content) -> bool {
+    let plain =
+        |p: &Part| p.accepted_answers.is_empty() && p.choices.is_empty() && p.media.is_empty();
+    !c.parts.is_empty() && !(c.kind == Kind::MultiPart && c.parts.iter().all(plain))
+}
+
 fn question_form(
     action: &str,
     c: &Content,
@@ -462,9 +625,16 @@ fn question_form(
     editing: bool,
 ) -> Markup {
     let kind_is = |k: Kind| c.kind == k;
+    let full_parts = uses_part_fields(c);
+    let blank = vec![empty_part(); SET_SIZE];
+    let (set, line_parts) = if full_parts {
+        (&c.parts, String::new())
+    } else {
+        (&blank, format_parts(&c.parts))
+    };
     html! {
         form #qform.stack method="post" action=(action) enctype="multipart/form-data" {
-            div #feedback hx-post="/questions/check" hx-trigger="input from:#qform delay:700ms, change from:#qform" hx-include="#qform" hx-encoding="multipart/form-data" hx-target="this" {
+            div #feedback hx-post="/questions/check" hx-trigger="input from:#qform delay:700ms, change from:#qform" hx-include="#qform" hx-encoding="multipart/form-data" hx-params="not files,part_files" hx-target="this" {
                 (feedback_html)
             }
             div.grid2 {
@@ -480,10 +650,16 @@ fn question_form(
                 }
             }
             label { "Question" textarea name="prompt" required { (c.prompt) } }
-            label { "Answer" span.hint { "For multi-part questions this can stay empty." } input type="text" name="answer" value=(c.answer); }
+            label { "Answer" span.hint { "Leave empty for multi-part questions and sets." } input type="text" name="answer" value=(c.answer); }
             label { "Also accepted" span.hint { "One per line: spellings, short forms." } textarea name="accepted" { (c.accepted_answers.join("\n")) } }
             label { "Choices" span.hint { "Multiple choice only: 3–6 lines, one of them the answer." } textarea name="choices" { (c.choices.join("\n")) } }
-            label { "Parts" span.hint { "Multi-part only, one per line: " code { "[prompt ::] answer [; points]" } } textarea name="parts" { (format_parts(&c.parts)) } }
+            label { "Parts" span.hint { "Multi-part only, one per line: " code { "[prompt ::] answer [; points]" } } textarea name="parts" { (line_parts) } }
+            details open[full_parts] {
+                summary { "Make it a set: several related questions in one" }
+                p.small.muted { "For image, audio and multiple-choice questions. Write what they share in the fields above and one part per question here. The set is voted on and used in a quiz as one question, and is worth the sum of its parts. Parts left empty are dropped." }
+                div #parts { @for p in set { (part_fields(p)) } }
+                button.small type="button" hx-get="/questions/part" hx-params="none" hx-target="#parts" hx-swap="beforeend" { "Add another part" }
+            }
             div.grid2 {
                 label { "Theme"
                     select name="theme" {
@@ -495,19 +671,8 @@ fn question_form(
                 label { "Points" input type="number" name="points" min="1" value=(c.points); }
             }
             label { "Tags" span.hint { "Comma-separated." } input type="text" name="tags" value=(c.tags.join(", ")); }
-            @if !c.media.is_empty() {
-                fieldset {
-                    legend { "Attached media (untick to remove)" }
-                    @for m in &c.media {
-                        @let val = format!("{}:{}", m.media_id, if m.kind == MediaKind::Audio { "audio" } else { "image" });
-                        label.row style="font-weight:400" {
-                            input type="checkbox" name="media" value=(val) checked;
-                            @if m.kind == MediaKind::Image { img src={"/media/" (m.media_id)} alt="" style="max-height:80px"; } @else { "Audio #" (m.media_id) }
-                        }
-                    }
-                }
-            }
-            label { "Add images or audio" span.hint { "Image and audio questions only. JPEG/PNG/GIF/WebP, MP3/OGG/M4A/FLAC/WAV." } input type="file" name="files" multiple accept="image/*,audio/*"; }
+            (media_boxes("media", &c.media))
+            label { "Add images or audio" span.hint { "Image and audio questions only; in a set, files here are shared by every part. JPEG/PNG/GIF/WebP, MP3/OGG/M4A/FLAC/WAV." } input type="file" name="files" multiple accept="image/*,audio/*"; }
             label { "Fun fact" span.hint { "Read out after the answer." } textarea name="fun_fact" { (c.fun_fact) } }
             label { "Background" span.hint { "The longer story, for the host." } textarea name="background" { (c.background) } }
             label { "Host notes" span.hint { "Pronunciation, what to accept." } textarea name="host_notes" { (c.host_notes) } }
@@ -540,12 +705,14 @@ async fn new_form(State(app): State<App>, v: Viewer) -> WebResult<Markup> {
 
 async fn check(State(app): State<App>, v: Viewer, mp: Multipart) -> WebResult<Markup> {
     let _ = v;
-    let f = read_form(mp).await?;
+    let f = read_form(mp, super::upload_limit(&app)).await?;
     let c = f.content(&settings::default_language(&app).await?);
     if c.prompt.is_empty() {
         return Ok(html! {});
     }
-    let (_, report, dups) = questions::check_draft(&app, c, None).await?;
+    let (_, mut report, dups) = questions::check_draft(&app, c, None).await?;
+    // Picked files are only sent with the finished form.
+    report.errors.retain(|e| !e.is_missing_file());
     Ok(feedback(Some(&report), &dups))
 }
 
@@ -555,17 +722,21 @@ async fn create(
     headers: HeaderMap,
     mp: Multipart,
 ) -> WebResult<Response> {
+    keep_form(&headers, try_create(app, v, &headers, mp).await)
+}
+
+async fn try_create(
+    app: App,
+    v: Viewer,
+    headers: &HeaderMap,
+    mp: Multipart,
+) -> WebResult<Response> {
     let me = v.member().clone();
     members::require_in_group(&app, &me, app.now()).await?;
-    let f = read_form(mp).await?;
+    let mut f = read_form(mp, super::upload_limit(&app)).await?;
     ensure_theme(&app, &f, me.id).await?;
-    let c = attach_uploads(
-        &app,
-        &f,
-        me.id,
-        f.content(&settings::default_language(&app).await?),
-    )
-    .await?;
+    store_uploads(&app, &mut f, me.id).await?;
+    let c = f.content(&settings::default_language(&app).await?);
     let themes = questions::themes(&app).await?;
     let again = |fb: Markup, confirm: bool| {
         let extra = html! {
@@ -582,7 +753,7 @@ async fn create(
     };
     match questions::submit(&app, &me, c.clone(), f.confirm, app.now()).await? {
         SubmitOutcome::Submitted(id) => Ok(go(
-            &headers,
+            headers,
             &with_notice(
                 &format!("/questions/{id}"),
                 "Submitted. The group can vote now.",
@@ -800,17 +971,22 @@ async fn edit(
     Path(id): Path<i64>,
     mp: Multipart,
 ) -> WebResult<Response> {
+    keep_form(&headers, try_edit(app, v, &headers, id, mp).await)
+}
+
+async fn try_edit(
+    app: App,
+    v: Viewer,
+    headers: &HeaderMap,
+    id: i64,
+    mp: Multipart,
+) -> WebResult<Response> {
     let me = v.member().clone();
     members::require_in_group(&app, &me, app.now()).await?;
-    let f = read_form(mp).await?;
+    let mut f = read_form(mp, super::upload_limit(&app)).await?;
     ensure_theme(&app, &f, me.id).await?;
-    let c = attach_uploads(
-        &app,
-        &f,
-        me.id,
-        f.content(&settings::default_language(&app).await?),
-    )
-    .await?;
+    store_uploads(&app, &mut f, me.id).await?;
+    let c = f.content(&settings::default_language(&app).await?);
     let notice = match questions::edit(&app, id, &me, c, &f.rationale, app.now()).await? {
         EditOutcome::NoChange => "Nothing changed.".to_string(),
         EditOutcome::Applied { reopened: true, .. } => "Saved. The vote starts over.".to_string(),
@@ -818,7 +994,7 @@ async fn edit(
         EditOutcome::Proposed(pid) => format!("Proposal #{pid} filed."),
     };
     Ok(go(
-        &headers,
+        headers,
         &with_notice(&format!("/questions/{id}"), &notice),
     ))
 }
@@ -998,78 +1174,6 @@ async fn serve_media(
         .into_response())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::model::Part;
-
-    #[test]
-    fn parts_round_trip() {
-        let parts = parse_parts("North :: Oulu ; 2\nTurku\n :: Pori\nVaasa ; x");
-        assert_eq!(
-            parts[0],
-            Part {
-                prompt: Some("North".into()),
-                answer: "Oulu".into(),
-                points: 2
-            }
-        );
-        assert_eq!(
-            parts[1],
-            Part {
-                prompt: None,
-                answer: "Turku".into(),
-                points: 1
-            }
-        );
-        assert_eq!(
-            parts[2],
-            Part {
-                prompt: None,
-                answer: "Pori".into(),
-                points: 1
-            }
-        );
-        assert_eq!(parts[3].answer, "Vaasa ; x");
-        assert_eq!(format_parts(&parts[..2]), "North :: Oulu ; 2\nTurku");
-        let refs = media_refs(&[
-            "3:image".into(),
-            "4:audio".into(),
-            "x".into(),
-            "y:image".into(),
-        ]);
-        assert_eq!(refs.len(), 2);
-        assert_eq!(refs[1].kind, MediaKind::Audio);
-    }
-
-    #[test]
-    fn form_to_content() {
-        let f = QForm {
-            kind: "multiple_choice".into(),
-            prompt: " Largest lake? ".into(),
-            answer: "Saimaa".into(),
-            choices: "Saimaa\nPäijänne\n\nInari".into(),
-            parts: "ignored".into(),
-            difficulty: "2".into(),
-            theme: "geography".into(),
-            tags: "lakes, finland lakes".into(),
-            ..Default::default()
-        };
-        let c = f.content("fi");
-        assert_eq!(c.kind, Kind::MultipleChoice);
-        assert_eq!(c.choices.len(), 3);
-        assert!(c.parts.is_empty());
-        assert_eq!(c.language, "fi");
-        assert_eq!(c.tags, vec!["lakes", "finland"]);
-        assert_eq!(c.difficulty, 2);
-        let g = QForm {
-            new_theme: "  Board  Games ".into(),
-            ..Default::default()
-        };
-        assert_eq!(g.content("en").theme, "board games");
-    }
-}
-
 // ---------------------------------------------------------------- settings
 
 async fn settings_page(
@@ -1111,4 +1215,78 @@ async fn save_settings(
         &headers,
         &with_notice("/settings", &format!("New questions are now in “{l}”.")),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_round_trip() {
+        let parts = parse_parts("North :: Oulu ; 2\nTurku\n :: Pori\nVaasa ; x");
+        assert_eq!(
+            parts[0],
+            Part {
+                prompt: Some("North".into()),
+                answer: "Oulu".into(),
+                points: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            parts[1],
+            Part {
+                prompt: None,
+                answer: "Turku".into(),
+                points: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            parts[2],
+            Part {
+                prompt: None,
+                answer: "Pori".into(),
+                points: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(parts[3].answer, "Vaasa ; x");
+        assert_eq!(format_parts(&parts[..2]), "North :: Oulu ; 2\nTurku");
+        let refs = media_refs(&[
+            "3:image".into(),
+            "4:audio".into(),
+            "x".into(),
+            "y:image".into(),
+        ]);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[1].kind, MediaKind::Audio);
+    }
+
+    #[test]
+    fn form_to_content() {
+        let f = QForm {
+            kind: "multiple_choice".into(),
+            prompt: " Largest lake? ".into(),
+            answer: "Saimaa".into(),
+            choices: "Saimaa\nPäijänne\n\nInari".into(),
+            parts: "ignored".into(),
+            difficulty: "2".into(),
+            theme: "geography".into(),
+            tags: "lakes, finland lakes".into(),
+            ..Default::default()
+        };
+        let c = f.content("fi");
+        assert_eq!(c.kind, Kind::MultipleChoice);
+        assert_eq!(c.choices.len(), 3);
+        assert!(c.parts.is_empty());
+        assert_eq!(c.language, "fi");
+        assert_eq!(c.tags, vec!["lakes", "finland"]);
+        assert_eq!(c.difficulty, 2);
+        let g = QForm {
+            new_theme: "  Board  Games ".into(),
+            ..Default::default()
+        };
+        assert_eq!(g.content("en").theme, "board games");
+    }
 }

@@ -60,6 +60,34 @@ struct Row {
     id: i64,
     payload: String,
     attempts: i64,
+    dedupe_key: Option<String>,
+}
+
+/// `q7:r1` for the media, details and card of a voting round, which only make
+/// sense in order.
+fn round_of(key: &str) -> Option<String> {
+    let mut it = key.split(':');
+    matches!(it.next()?, "media" | "details" | "card")
+        .then(|| Some(format!("{}:{}", it.next()?, it.next()?)))
+        .flatten()
+}
+
+/// Whether an earlier message of the same round is still to be sent. One that
+/// failed for good doesn't hold up the rest.
+async fn must_wait(app: &App, row: &Row) -> Result<bool> {
+    let Some(round) = row.dedupe_key.as_deref().and_then(round_of) else {
+        return Ok(false);
+    };
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox WHERE id < ? AND sent_at IS NULL AND failed_at IS NULL
+           AND (dedupe_key LIKE 'media:' || ? || ':%' OR dedupe_key LIKE 'details:' || ? || ':%')",
+    )
+    .bind(row.id)
+    .bind(&round)
+    .bind(&round)
+    .fetch_one(&app.db)
+    .await?;
+    Ok(n > 0)
 }
 
 fn backoff(attempts: i64) -> Duration {
@@ -69,7 +97,7 @@ fn backoff(attempts: i64) -> Duration {
 /// Delivers everything due, oldest first. Returns how many were sent.
 pub async fn deliver_due(app: &App, now: DateTime<Utc>) -> Result<usize> {
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, payload, attempts FROM outbox
+        "SELECT id, payload, attempts, dedupe_key FROM outbox
          WHERE sent_at IS NULL AND failed_at IS NULL AND next_attempt_at <= ? ORDER BY id LIMIT 50",
     )
     .bind(ts(now))
@@ -77,6 +105,9 @@ pub async fn deliver_due(app: &App, now: DateTime<Utc>) -> Result<usize> {
     .await?;
     let mut sent = 0;
     for row in rows {
+        if must_wait(app, &row).await? {
+            continue;
+        }
         let item: Outgoing = serde_json::from_str(&row.payload)?;
         match deliver(app, &item).await {
             Ok(()) => {
@@ -170,6 +201,14 @@ async fn deliver(app: &App, item: &Outgoing) -> Result<(), TgError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_from_keys() {
+        assert_eq!(round_of("details:q7:r1:ab:0"), Some("q7:r1".into()));
+        assert_eq!(round_of("card:q7:r1"), Some("q7:r1".into()));
+        assert_eq!(round_of("react:boo:q7"), None);
+        assert_eq!(round_of("proposal:3"), None);
+    }
 
     #[test]
     fn backoff_grows_and_caps() {

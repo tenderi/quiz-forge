@@ -1,6 +1,6 @@
 //! Page chrome and shared components.
 
-use crate::domain::model::{Content, Field, Kind};
+use crate::domain::model::{Content, Field, Kind, MediaRef};
 use crate::service::members::Member;
 use maud::{DOCTYPE, Markup, html};
 
@@ -82,7 +82,7 @@ pub fn stars(d: i64) -> String {
 
 pub fn meta_chips(c: &Content) -> Markup {
     html! {
-        span.chip { (c.kind.label()) }
+        span.chip { (c.kind.label()) @if c.is_set() { " set · " (c.parts.len()) " parts" } }
         span.chip { (c.theme) }
         span.chip title={"difficulty " (c.difficulty)} { (stars(i64::from(c.difficulty))) }
         span.chip { (c.language) }
@@ -90,11 +90,11 @@ pub fn meta_chips(c: &Content) -> Markup {
     }
 }
 
-pub fn media_view(c: &Content) -> Markup {
+pub fn media_view(media: &[MediaRef]) -> Markup {
     html! {
-        @if !c.media.is_empty() {
+        @if !media.is_empty() {
             div.media {
-                @for m in &c.media {
+                @for m in media {
                     @match m.kind {
                         crate::domain::model::MediaKind::Image => img src={"/media/" (m.media_id)} alt="question image" loading="lazy";
                         crate::domain::model::MediaKind::Audio => audio controls preload="none" src={"/media/" (m.media_id)} {}
@@ -110,14 +110,38 @@ pub fn answer_block(c: &Content, open: bool) -> Markup {
     html! {
         details.answer open[open] {
             summary { "Answer" }
-            @if c.kind == Kind::MultiPart {
-                ol { @for p in &c.parts { li { @if let Some(pp) = &p.prompt { (pp) ": " } b { (p.answer) } " (" (p.points) " p)" } } }
+            @if !c.parts.is_empty() {
+                ol type=[c.is_set().then_some("a")] {
+                    @for p in &c.parts {
+                        li {
+                            @if let Some(pp) = &p.prompt { (pp) ": " } b { (p.answer) } " (" (p.points) " p)"
+                            @if !p.accepted_answers.is_empty() { span.small { " · also accepted: " (p.accepted_answers.join(", ")) } }
+                        }
+                    }
+                }
             } @else {
                 p { b { (c.answer) } @if c.points > 1 { " (" (c.points) " p)" } }
             }
             @if !c.accepted_answers.is_empty() { p.small { "Also accepted: " (c.accepted_answers.join(", ")) } }
             @if !c.fun_fact.is_empty() { p { "💡 " (c.fun_fact) } }
             @if !c.host_notes.is_empty() { p.small.muted { "Host notes: " (c.host_notes) } }
+        }
+    }
+}
+
+/// The questions of a set, lettered, without their answers.
+pub fn set_view(c: &Content) -> Markup {
+    html! {
+        @if c.is_set() {
+            ol.set type="a" {
+                @for p in &c.parts {
+                    li {
+                        @if let Some(pp) = &p.prompt { p { (pp) } }
+                        @if !p.choices.is_empty() { ol type="A" { @for ch in &p.choices { li { (ch) } } } }
+                        (media_view(&p.media))
+                    }
+                }
+            }
         }
     }
 }
@@ -129,7 +153,8 @@ pub fn content_view(c: &Content, open_answer: bool) -> Markup {
         @if c.kind == Kind::MultipleChoice {
             ol type="A" { @for ch in &c.choices { li { (ch) } } }
         }
-        (media_view(c))
+        (media_view(&c.media))
+        (set_view(c))
         (answer_block(c, open_answer))
         @if !c.background.is_empty() {
             details { summary { "Background" } p { (c.background) } }
@@ -145,6 +170,29 @@ pub fn content_view(c: &Content, open_answer: bool) -> Markup {
     }
 }
 
+/// Everything about a part, so a diff shows whichever bit changed.
+fn part_text(o: &serde_json::Map<String, serde_json::Value>) -> String {
+    let get = |k: &str| o.get(k).map(value_text).filter(|s| !s.is_empty());
+    let mut s = String::new();
+    if let Some(p) = get("prompt") {
+        s.push_str(&format!("{p}: "));
+    }
+    s.push_str(&get("answer").unwrap_or_default());
+    if let Some(p) = get("points").filter(|p| p != "1") {
+        s.push_str(&format!(" ({p} p)"));
+    }
+    for (k, label) in [
+        ("accepted_answers", "also "),
+        ("choices", "choices "),
+        ("media", ""),
+    ] {
+        if let Some(v) = get(k) {
+            s.push_str(&format!(" [{label}{v}]"));
+        }
+    }
+    s
+}
+
 fn value_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
@@ -152,11 +200,10 @@ fn value_text(v: &serde_json::Value) -> String {
             .iter()
             .map(|x| match x {
                 serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Object(o) if o.contains_key("answer") => part_text(o),
                 serde_json::Value::Object(o) => o
-                    .get("answer")
-                    .and_then(|a| a.as_str())
-                    .map(String::from)
-                    .or_else(|| o.get("media_id").map(|m| format!("media #{m}")))
+                    .get("media_id")
+                    .map(|m| format!("media #{m}"))
                     .unwrap_or_else(|| x.to_string()),
                 other => other.to_string(),
             })
@@ -210,6 +257,13 @@ mod tests {
         assert_eq!(
             value_text(&serde_json::json!([{"media_id": 3, "kind": "image"}])),
             "media #3"
+        );
+        assert_eq!(
+            value_text(&serde_json::json!([{
+                "prompt": "Who?", "answer": "x", "points": 2, "accepted_answers": ["y"],
+                "media": [{"media_id": 3, "kind": "image"}]
+            }])),
+            "Who?: x (2 p) [also y] [media #3]"
         );
         assert_eq!(value_text(&serde_json::json!(3)), "3");
         assert_eq!(stars(9), "★★★★★");

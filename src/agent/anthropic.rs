@@ -38,7 +38,10 @@ For the question you are given:
 1. Fact-check the answer (and accepted alternatives, choices, parts, fun fact and background). Use web search when \
 you are not certain. Verdict: ok (correct and unambiguous), doubtful (possibly wrong or ambiguous: say why), wrong \
 (the given answer is incorrect: give the correct one in corrected_answer), unverifiable, or time_sensitive (true now \
-but will change, e.g. current record holders).
+but will change, e.g. current record holders). \
+A question with parts is a set on one theme: check every part, name the part you mean in the explanation, and leave \
+corrected_answer null. A part without its own prompt, choices or media uses the question's. Attached images come in \
+order: the question's own first, then each part's.
 2. Spelling, grammar and punctuation: put corrected text in typo_fixes for the fields that need it, written in the \
 question's own language, changing nothing but the errors. Leave a field null when it is fine. Never rephrase.
 3. If the question has no fun fact, you may suggest one short, verified, interesting fact to read after the answer. \
