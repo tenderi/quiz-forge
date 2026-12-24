@@ -249,7 +249,8 @@ async fn load_cands(
             language: c.language.clone(),
             used: used.contains(&qid),
             spoiled: spoiled.contains(&qid),
-            dedupe: prepare(&c.prompt, &answers, &c.language),
+            dedupe: prepare(&c.prompt, &answers, &c.language)
+                .with_parts(&c.part_questions(), &c.language),
         });
         contents.insert(qid, c);
     }

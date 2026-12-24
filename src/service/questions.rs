@@ -182,6 +182,7 @@ async fn candidates(conn: &mut SqliteConnection) -> Result<Vec<Candidate>> {
                 status,
                 language: c.language.clone(),
                 answers: c.all_answers().into_iter().map(String::from).collect(),
+                parts: c.part_questions(),
                 prompt: c.prompt,
             }
         })
@@ -195,14 +196,9 @@ async fn duplicates(
 ) -> Result<Vec<Match>> {
     let cands = candidates(conn).await?;
     let answers: Vec<String> = c.all_answers().into_iter().map(String::from).collect();
-    Ok(dedupe::find_similar(
-        &c.prompt,
-        &answers,
-        &c.language,
-        &cands,
-        exclude,
-        DUPLICATE_LIMIT,
-    ))
+    let me = dedupe::prepare(&c.prompt, &answers, &c.language)
+        .with_parts(&c.part_questions(), &c.language);
+    Ok(dedupe::find_similar(&me, &cands, exclude, DUPLICATE_LIMIT))
 }
 
 /// Media references must point at stored files of the right kind.
@@ -395,6 +391,48 @@ async fn insert_version(
     .last_insert_rowid())
 }
 
+/// Queues the full text of a question that doesn't fit on its vote card. Keyed
+/// by the text, so it's posted once, and again only when an edit changes it.
+async fn queue_details(
+    conn: &mut SqliteConnection,
+    qid: i64,
+    round: i64,
+    c: &Content,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let details = cards::card_details(qid, c);
+    let hash = crate::domain::text::stable_hash(&[&details.concat()]);
+    for (i, html) in details.into_iter().enumerate() {
+        enqueue(
+            conn,
+            &Outgoing::Group {
+                msg: OutMessage::text(html),
+            },
+            Some(&format!("details:q{qid}:r{round}:{}:{i}", &hash[..12])),
+            now,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Queues an update of a posted vote card. `c` is what the card shows; it may
+/// have outgrown the card since it was posted.
+async fn refresh_card(
+    conn: &mut SqliteConnection,
+    qid: i64,
+    round: i64,
+    c: &Content,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    queue_details(conn, qid, round, c, now).await?;
+    let card = Outgoing::VoteCardRefresh {
+        question_id: qid,
+        round,
+    };
+    enqueue(conn, &card, None, now).await
+}
+
 /// Opens voting round `round` and queues its card (media first, so the card
 /// lands under the picture).
 async fn open_round(
@@ -438,17 +476,7 @@ async fn open_round(
         )
         .await?;
     }
-    for (i, html) in cards::card_details(qid, c).into_iter().enumerate() {
-        enqueue(
-            conn,
-            &Outgoing::Group {
-                msg: OutMessage::text(html),
-            },
-            Some(&format!("details:q{qid}:r{round}:{i}")),
-            now,
-        )
-        .await?;
-    }
+    queue_details(conn, qid, round, c, now).await?;
     enqueue(
         conn,
         &Outgoing::VoteCard {
@@ -595,16 +623,8 @@ pub async fn vote(
     if outcome == Some(Outcome::Accepted) {
         close_round(&mut tx, &q, Outcome::Accepted, now).await?;
     }
-    enqueue(
-        &mut tx,
-        &Outgoing::VoteCardRefresh {
-            question_id: qid,
-            round: q.vote_round,
-        },
-        None,
-        now,
-    )
-    .await?;
+    let shown = current_version(&mut tx, &q).await?.content();
+    refresh_card(&mut tx, qid, q.vote_round, &shown, now).await?;
     tx.commit().await?;
     app.outbox_wake.notify_one();
     let (yes, no) = r.tally();
@@ -682,16 +702,8 @@ pub async fn expire_votes(app: &App, now: DateTime<Utc>) -> Result<usize> {
         let mut r = load_round(&mut tx, &q).await?;
         if r.expire(now) == Some(Outcome::Rejected) {
             close_round(&mut tx, &q, Outcome::Rejected, now).await?;
-            enqueue(
-                &mut tx,
-                &Outgoing::VoteCardRefresh {
-                    question_id: qid,
-                    round: q.vote_round,
-                },
-                None,
-                now,
-            )
-            .await?;
+            let shown = current_version(&mut tx, &q).await?.content();
+            refresh_card(&mut tx, qid, q.vote_round, &shown, now).await?;
             n += 1;
         }
         tx.commit().await?;
@@ -720,16 +732,8 @@ async fn reopen(
     .bind(q.vote_round)
     .execute(&mut *conn)
     .await?;
-    enqueue(
-        conn,
-        &Outgoing::VoteCardRefresh {
-            question_id: q.id,
-            round: q.vote_round,
-        },
-        None,
-        now,
-    )
-    .await?;
+    let shown = current_version(conn, q).await?.content();
+    refresh_card(conn, q.id, q.vote_round, &shown, now).await?;
     let round = q.vote_round + 1;
     sqlx::query(
         "UPDATE question SET status = 'voting', vote_round = ?, updated_at = ? WHERE id = ?",
@@ -857,16 +861,7 @@ pub(crate) async fn apply(
     if reopen_vote {
         reopen(conn, app, q, c, now).await?;
     } else if q.status() == Status::Voting {
-        enqueue(
-            conn,
-            &Outgoing::VoteCardRefresh {
-                question_id: q.id,
-                round: q.vote_round,
-            },
-            None,
-            now,
-        )
-        .await?;
+        refresh_card(conn, q.id, q.vote_round, c, now).await?;
     }
     // A number answer appearing through an edit earns its Boo too.
     let was = cur.report().map(|r| r.answer_class);

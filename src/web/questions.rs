@@ -309,25 +309,40 @@ struct QForm {
     files: Vec<Vec<u8>>,
 }
 
-async fn read_form(mut mp: Multipart) -> Result<QForm, WebError> {
+/// Reads the form, keeping at most `limit` bytes. A form over it is still read
+/// to the end, since browsers don't show an answer sent before that.
+async fn read_form(mut mp: Multipart, limit: usize) -> Result<QForm, WebError> {
     let bad = |e: axum::extract::multipart::MultipartError| {
         WebError(AppError::Invalid(format!("Couldn't read the form: {e}")))
     };
     let mut f = QForm::default();
-    while let Some(field) = mp.next_field().await.map_err(bad)? {
+    let (mut room, mut over) = (limit, false);
+    while let Some(mut field) = mp.next_field().await.map_err(bad)? {
         let name = field.name().unwrap_or("").to_string();
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = field.chunk().await.map_err(bad)? {
+            over |= chunk.len() > room;
+            if over {
+                bytes = Vec::new();
+            } else {
+                room -= chunk.len();
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        if over {
+            continue;
+        }
         if name == "files" || name == "part_files" {
-            let bytes = field.bytes().await.map_err(bad)?;
             if !bytes.is_empty() {
                 let files = match f.set.last_mut() {
                     Some(p) if name == "part_files" => &mut p.files,
                     _ => &mut f.files,
                 };
-                files.push(bytes.to_vec());
+                files.push(bytes);
             }
             continue;
         }
-        let val = field.text().await.map_err(bad)?;
+        let val = String::from_utf8_lossy(&bytes).into_owned();
         // Each part starts with a `part` marker; its fields follow in page order.
         if name == "part" {
             f.set.push(PartForm::default());
@@ -370,7 +385,31 @@ async fn read_form(mut mp: Multipart) -> Result<QForm, WebError> {
             _ => {}
         }
     }
+    if over {
+        return Err(WebError(AppError::Invalid(format!(
+            "These files are too big to send together (max {} MB in one go). Pick smaller ones, or save the question with some of them and add the rest by editing it.",
+            limit / 1024 / 1024
+        ))));
+    }
     Ok(f)
+}
+
+/// Shows a problem at the top of the form instead of replacing the page, so
+/// nothing typed or picked is lost.
+fn keep_form(headers: &HeaderMap, r: WebResult<Response>) -> WebResult<Response> {
+    match r {
+        Err(WebError(AppError::Invalid(why))) if super::is_htmx(headers) => Ok((
+            StatusCode::BAD_REQUEST,
+            [
+                ("hx-retarget", "#feedback"),
+                ("hx-reswap", "innerHTML show:window:top"),
+                ("hx-push-url", "false"),
+            ],
+            html! { div.errors { (why) } },
+        )
+            .into_response()),
+        r => r,
+    }
 }
 
 fn lines(s: &str) -> Vec<String> {
@@ -415,18 +454,19 @@ impl QForm {
         } else {
             questions::normalize_theme(&self.new_theme)
         };
-        let set: Vec<Part> = self
-            .set
-            .iter()
-            .map(|p| Part {
-                prompt: Some(p.prompt.clone()),
-                answer: p.answer.clone(),
-                points: p.points.trim().parse().unwrap_or(1),
-                accepted_answers: lines(&p.accepted),
-                choices: lines(&p.choices),
-                media: media_refs(&p.media),
-            })
-            .collect();
+        let mut parts = if kind == Kind::MultiPart {
+            parse_parts(&self.parts)
+        } else {
+            vec![]
+        };
+        parts.extend(self.set.iter().map(|p| Part {
+            prompt: Some(p.prompt.clone()),
+            answer: p.answer.clone(),
+            points: p.points.trim().parse().unwrap_or(1),
+            accepted_answers: lines(&p.accepted),
+            choices: lines(&p.choices),
+            media: media_refs(&p.media),
+        }));
         Content {
             kind,
             prompt: self.prompt.clone(),
@@ -437,11 +477,7 @@ impl QForm {
             } else {
                 vec![]
             },
-            parts: if kind == Kind::MultiPart && !self.parts.trim().is_empty() {
-                parse_parts(&self.parts)
-            } else {
-                set
-            },
+            parts,
             points: self.points.trim().parse().unwrap_or(1),
             media: media_refs(&self.media),
             difficulty: self.difficulty.trim().parse().unwrap_or(3),
@@ -470,16 +506,6 @@ impl QForm {
                 .iter_mut()
                 .map(|p| (std::mem::take(&mut p.files), &mut p.media)),
         )
-    }
-
-    /// Stands in for files that are picked but not stored yet, so the live
-    /// check doesn't ask for them.
-    fn assume_uploads(&mut self) {
-        for (files, media) in self.uploads() {
-            for (_, kind) in files.iter().filter_map(|b| media::sniff(b)) {
-                media.push(media_value(0, kind));
-            }
-        }
     }
 }
 
@@ -608,7 +634,7 @@ fn question_form(
     };
     html! {
         form #qform.stack method="post" action=(action) enctype="multipart/form-data" {
-            div #feedback hx-post="/questions/check" hx-trigger="input from:#qform delay:700ms, change from:#qform" hx-include="#qform" hx-encoding="multipart/form-data" hx-target="this" {
+            div #feedback hx-post="/questions/check" hx-trigger="input from:#qform delay:700ms, change from:#qform" hx-include="#qform" hx-encoding="multipart/form-data" hx-params="not files,part_files" hx-target="this" {
                 (feedback_html)
             }
             div.grid2 {
@@ -679,13 +705,14 @@ async fn new_form(State(app): State<App>, v: Viewer) -> WebResult<Markup> {
 
 async fn check(State(app): State<App>, v: Viewer, mp: Multipart) -> WebResult<Markup> {
     let _ = v;
-    let mut f = read_form(mp).await?;
-    f.assume_uploads();
+    let f = read_form(mp, super::upload_limit(&app)).await?;
     let c = f.content(&settings::default_language(&app).await?);
     if c.prompt.is_empty() {
         return Ok(html! {});
     }
-    let (_, report, dups) = questions::check_draft(&app, c, None).await?;
+    let (_, mut report, dups) = questions::check_draft(&app, c, None).await?;
+    // Picked files are only sent with the finished form.
+    report.errors.retain(|e| !e.is_missing_file());
     Ok(feedback(Some(&report), &dups))
 }
 
@@ -695,9 +722,18 @@ async fn create(
     headers: HeaderMap,
     mp: Multipart,
 ) -> WebResult<Response> {
+    keep_form(&headers, try_create(app, v, &headers, mp).await)
+}
+
+async fn try_create(
+    app: App,
+    v: Viewer,
+    headers: &HeaderMap,
+    mp: Multipart,
+) -> WebResult<Response> {
     let me = v.member().clone();
     members::require_in_group(&app, &me, app.now()).await?;
-    let mut f = read_form(mp).await?;
+    let mut f = read_form(mp, super::upload_limit(&app)).await?;
     ensure_theme(&app, &f, me.id).await?;
     store_uploads(&app, &mut f, me.id).await?;
     let c = f.content(&settings::default_language(&app).await?);
@@ -717,7 +753,7 @@ async fn create(
     };
     match questions::submit(&app, &me, c.clone(), f.confirm, app.now()).await? {
         SubmitOutcome::Submitted(id) => Ok(go(
-            &headers,
+            headers,
             &with_notice(
                 &format!("/questions/{id}"),
                 "Submitted. The group can vote now.",
@@ -935,9 +971,19 @@ async fn edit(
     Path(id): Path<i64>,
     mp: Multipart,
 ) -> WebResult<Response> {
+    keep_form(&headers, try_edit(app, v, &headers, id, mp).await)
+}
+
+async fn try_edit(
+    app: App,
+    v: Viewer,
+    headers: &HeaderMap,
+    id: i64,
+    mp: Multipart,
+) -> WebResult<Response> {
     let me = v.member().clone();
     members::require_in_group(&app, &me, app.now()).await?;
-    let mut f = read_form(mp).await?;
+    let mut f = read_form(mp, super::upload_limit(&app)).await?;
     ensure_theme(&app, &f, me.id).await?;
     store_uploads(&app, &mut f, me.id).await?;
     let c = f.content(&settings::default_language(&app).await?);
@@ -948,7 +994,7 @@ async fn edit(
         EditOutcome::Proposed(pid) => format!("Proposal #{pid} filed."),
     };
     Ok(go(
-        &headers,
+        headers,
         &with_notice(&format!("/questions/{id}"), &notice),
     ))
 }

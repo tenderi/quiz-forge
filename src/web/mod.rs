@@ -29,6 +29,8 @@ fn upload_limit(app: &App) -> usize {
 }
 
 pub fn router(app: App) -> Router {
+    // The form itself refuses more than the limit, with a proper message. That
+    // needs the whole request read (and thrown away), hence the margin here.
     let limit = upload_limit(&app);
     Router::new()
         .route("/", get(questions::dashboard))
@@ -38,7 +40,7 @@ pub fn router(app: App) -> Router {
         .route("/login", get(login_help))
         .route("/login/{token}", get(login))
         .route("/logout", post(logout))
-        .merge(questions::routes().layer(DefaultBodyLimit::max(limit)))
+        .merge(questions::routes().layer(DefaultBodyLimit::max(limit * 4)))
         .merge(quizzes::routes())
         .merge(print::routes())
         .layer(middleware::from_fn_with_state(app.clone(), csrf))

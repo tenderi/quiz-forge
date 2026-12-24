@@ -467,6 +467,7 @@ async fn image_set_from_form_to_printouts() {
         ("kind", b"image"),
         ("prompt", "Nimeä säveltäjät".as_bytes()),
         ("answer", b""),
+        ("accepted", "Etunimikin käy".as_bytes()),
         ("difficulty", b"3"),
         ("theme", b"music"),
         ("language", b"fi"),
@@ -483,13 +484,21 @@ async fn image_set_from_form_to_printouts() {
         f
     };
 
-    // The live check knows a picture is on its way, and names the part at fault.
-    let chk = c
-        .post_ordered(
-            "/questions/check",
-            &with_answers(["Sibelius", "", "Saariaho"]),
-        )
-        .await;
+    // The live check comes without the files: it names the part at fault and
+    // doesn't ask for pictures.
+    assert!(form.contains("hx-params=\"not files,part_files\""));
+    let typed: Vec<(&str, &[u8])> = with_answers(["Sibelius", "", "Saariaho"])
+        .into_iter()
+        .filter(|(k, _)| !k.ends_with("files"))
+        .map(|(k, v)| {
+            if k == "part_answer" && v.is_empty() {
+                ("part_prompt", b"Kuka?".as_slice())
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+    let chk = c.post_ordered("/questions/check", &typed).await;
     assert!(
         chk.body.contains("Part 2: The answer is empty"),
         "{}",
@@ -569,9 +578,54 @@ async fn image_set_from_form_to_printouts() {
     assert_eq!(present.matches("<img").count(), 3);
     let csv = c.get("/quizzes/1/answers.csv").await.body;
     assert!(
-        csv.contains("1.1b,Pictures,Nimeä säveltäjät,Merikanto,,1"),
+        csv.contains("1.1b,Pictures,Nimeä säveltäjät,Merikanto,Etunimikin käy,1"),
         "{csv}"
     );
+}
+
+#[tokio::test]
+async fn form_problems_keep_the_form() {
+    let mut h = h_with(|c| {
+        c.media_max_image_bytes = 1024 * 1024;
+        c.media_max_audio_bytes = 1024 * 1024;
+    })
+    .await;
+    fixed_clock(&mut h);
+    let a = h.member(1, "Aino").await;
+    let c = login(&h, &a).await;
+    // Five files within their own cap, but over the form's 4 MB together.
+    let clip = [b"ID3".as_slice(), &vec![0; 1000 * 1000]].concat();
+    let mut f: Vec<(&str, &[u8])> = vec![("kind", b"audio"), ("prompt", b"Songs")];
+    for _ in 0..5 {
+        f.extend([
+            ("part", b"1".as_slice()),
+            ("part_answer", b"X"),
+            ("part_files", &clip),
+        ]);
+    }
+    let res = c.post_ordered("/questions", &f).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.header("hx-retarget"), "#feedback");
+    assert!(res.body.contains("max 4 MB in one go"), "{}", res.body);
+    assert!(!res.body.contains("<html"));
+    assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
+}
+
+#[tokio::test]
+async fn multi_part_lines_and_part_fields_add_up() {
+    let mut h = h().await;
+    fixed_clock(&mut h);
+    let a = h.member(1, "Aino").await;
+    let c = login(&h, &a).await;
+    let mut f = q_fields("Pääkaupungit", "");
+    f[0] = ("kind", "multi_part");
+    f.push(("parts", "Oslo\nRiga"));
+    f.push(("part", "1"));
+    f.push(("part_answer", "Rooma"));
+    f.push(("part_accepted", "Roma"));
+    c.post_multipart("/questions", &f, &[]).await;
+    let d = questions::detail(&h.app, 1).await.unwrap();
+    assert_eq!(d.current.content.answer, "Oslo, Riga, Rooma");
 }
 
 #[tokio::test]

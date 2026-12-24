@@ -5,11 +5,11 @@ mod common;
 
 use chrono::Duration;
 use common::*;
-use quiz_forge::domain::model::{Field, Kind, Part};
+use quiz_forge::domain::model::{Content, Field, Kind, Part};
 use quiz_forge::domain::rules::RuleError;
 use quiz_forge::domain::voting::{Outcome, Vote};
 use quiz_forge::service::questions::{self, DecideOutcome, EditOutcome, Filter, SubmitOutcome};
-use quiz_forge::service::telegram::Button;
+use quiz_forge::service::telegram::{Button, TgError};
 use quiz_forge::service::{AppError, media, members};
 
 #[tokio::test]
@@ -237,12 +237,10 @@ async fn unknown_theme_and_missing_media_are_refused() {
     );
 }
 
-#[tokio::test]
-async fn a_long_set_posts_its_details_before_the_card() {
-    let h = h().await;
-    let a = h.member(1, "Aino").await;
+/// A choice set of `n` parts, roughly 430 characters each on a card.
+fn choice_set(n: usize) -> Content {
     let mut c = themed("Pääkaupungit", "", "geography", Kind::MultipleChoice, 3);
-    c.parts = (0..10)
+    c.parts = (0..n)
         .map(|i| Part {
             prompt: Some(format!("Kysymys {i}?")),
             answer: format!("{i}A{}", "x".repeat(78)),
@@ -254,7 +252,68 @@ async fn a_long_set_posts_its_details_before_the_card() {
             ..Default::default()
         })
         .collect();
-    h.submitted(&a, c).await;
+    c
+}
+
+#[tokio::test]
+async fn a_card_that_outgrows_itself_gets_its_details_posted() {
+    let h = h().await;
+    let a = h.member(1, "Aino").await;
+    let b = h.member(2, "Bo").await;
+    let mut c = choice_set(5);
+    let id = h.submitted(&a, c.clone()).await;
+    h.deliver().await;
+    assert_eq!(h.group_texts().len(), 1, "fits on the card");
+    c.fun_fact = "f".repeat(600);
+    let r = questions::edit(&h.app, id, &a, c, "", h.now).await.unwrap();
+    assert!(matches!(
+        r,
+        EditOutcome::Applied {
+            reopened: false,
+            ..
+        }
+    ));
+    h.deliver().await;
+    let texts = h.group_texts();
+    assert!(texts[1..].concat().contains("Kysymys 4?"));
+    assert!(texts[1..].concat().contains("fff"));
+    let edited = || h.tg.edited.lock().unwrap().last().unwrap().2.html.clone();
+    assert!(edited().contains("in the messages marked #1"));
+    // a vote updates the card without posting it all again
+    questions::vote(&h.app, id, None, &b, Vote::No, h.now)
+        .await
+        .unwrap();
+    h.deliver().await;
+    assert!(edited().contains("❌ 1"));
+    assert_eq!(h.group_texts().len(), texts.len());
+}
+
+#[tokio::test]
+async fn a_round_waits_for_its_earlier_messages() {
+    let mut h = h().await;
+    let a = h.member(1, "Aino").await;
+    h.submitted(&a, choice_set(10)).await;
+    h.submitted(&a, text("Pisin joki?", "Niili")).await;
+    h.tg.fail_next
+        .lock()
+        .unwrap()
+        .push(TgError::Transient("net".into()));
+    h.deliver().await;
+    let texts = h.group_texts();
+    assert_eq!(texts.len(), 1, "only the other question: {texts:?}");
+    assert!(texts[0].contains("Pisin joki"));
+    h.tick(Duration::seconds(31));
+    h.deliver().await;
+    let texts = h.group_texts();
+    assert!(texts[1].contains("Kysymys 0?"));
+    assert!(texts.last().unwrap().contains("in the messages marked #1"));
+}
+
+#[tokio::test]
+async fn a_long_set_posts_its_details_before_the_card() {
+    let h = h().await;
+    let a = h.member(1, "Aino").await;
+    h.submitted(&a, choice_set(10)).await;
     h.deliver().await;
     let sent = h.tg.sent.lock().unwrap().clone();
     assert!(sent.len() > 2);

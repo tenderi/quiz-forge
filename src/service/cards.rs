@@ -67,6 +67,8 @@ fn difficulty_stars(d: u8) -> String {
 
 /// Telegram refuses messages over 4096 characters, counted without markup.
 pub const MESSAGE_MAX: usize = 4000;
+/// What [`pack`] fills, leaving room to put the question's number on top.
+const PACK_MAX: usize = MESSAGE_MAX - 50;
 /// A question longer than this is posted in full ahead of the message with the
 /// buttons, which then has room for votes, warnings and the outcome.
 const BODY_MAX: usize = 2500;
@@ -115,7 +117,7 @@ pub fn clip(s: &str, max: usize) -> String {
 pub fn pack(blocks: &[Vec<String>]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |piece: &str| match out.last_mut() {
-        Some(m) if visible_len(m) + 1 + visible_len(piece) <= MESSAGE_MAX => {
+        Some(m) if visible_len(m) + 1 + visible_len(piece) <= PACK_MAX => {
             m.push('\n');
             m.push_str(piece);
         }
@@ -123,7 +125,7 @@ pub fn pack(blocks: &[Vec<String>]) -> Vec<String> {
     };
     for b in blocks {
         let whole = b.join("\n");
-        if visible_len(&whole) <= MESSAGE_MAX {
+        if visible_len(&whole) <= PACK_MAX {
             add(&whole);
         } else {
             b.iter().for_each(|l| add(l));
@@ -132,47 +134,80 @@ pub fn pack(blocks: &[Vec<String>]) -> Vec<String> {
     out
 }
 
-fn spoiler(label: &str, text: &str) -> String {
-    format!(
-        "{label}<tg-spoiler>{}</tg-spoiler>",
-        esc(&clip(text, LINE_MAX))
-    )
+/// Cuts plain text into pieces that fit on a line of [`pack`], at spaces when
+/// there are any.
+fn pieces(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while rest.encode_utf16().count() > LINE_MAX {
+        let mut n = 0;
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| {
+                n += c.len_utf16();
+                n > LINE_MAX
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        let cut = rest[..end]
+            .rfind(char::is_whitespace)
+            .filter(|i| *i > end / 2)
+            .unwrap_or(end);
+        out.push(rest[..cut].to_string());
+        rest = rest[cut..].trim_start();
+    }
+    out.push(rest.to_string());
+    out
+}
+
+/// A labelled text as lines for [`pack`], each wrapped in `tag` if given.
+pub fn text_lines(label: &str, text: &str, tag: Option<&str>) -> Vec<String> {
+    pieces(text)
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let label = if i == 0 { label } else { "" };
+            match tag {
+                Some(t) => format!("{label}<{t}>{}</{t}>", esc(p)),
+                None => format!("{label}{}", esc(p)),
+            }
+        })
+        .collect()
 }
 
 /// The whole question in blocks for [`pack`]: what's shared, then each part
 /// with its answer. Answers are spoilered.
 pub fn detail_blocks(c: &Content) -> Vec<Vec<String>> {
-    let line = |s: &str| esc(&clip(s, LINE_MAX));
+    let spoiler = |label: &str, text: &str| text_lines(label, text, Some("tg-spoiler"));
     let choices = |v: &[String]| -> Vec<String> {
         v.iter()
             .enumerate()
-            .map(|(i, ch)| format!("{}) {}", (b'A' + i as u8) as char, line(ch)))
+            .flat_map(|(i, ch)| text_lines(&format!("{}) ", (b'A' + i as u8) as char), ch, None))
             .collect()
     };
-    let mut head = vec![format!("<b>{}</b>", line(&c.prompt))];
+    let mut head = text_lines("", &c.prompt, Some("b"));
     if c.kind == Kind::MultipleChoice {
         head.extend(choices(&c.choices));
     }
     if c.parts.is_empty() {
-        head.push(spoiler("Answer: ", &c.answer));
+        head.extend(spoiler("Answer: ", &c.answer));
     }
     let mut blocks = vec![head];
     for (i, p) in c.parts.iter().enumerate() {
         let prompt = p.prompt.as_deref().unwrap_or("");
-        let mut b = vec![format!("<b>{})</b> {}", part_letter(i), line(prompt))];
+        let mut b = text_lines(&format!("<b>{})</b> ", part_letter(i)), prompt, None);
         b.extend(choices(&p.choices));
-        b.push(spoiler(&format!("Answer ({}p): ", p.points), &p.answer));
+        b.extend(spoiler(&format!("Answer ({}p): ", p.points), &p.answer));
         if !p.accepted_answers.is_empty() {
-            b.push(spoiler("Also accepted: ", &p.accepted_answers.join(", ")));
+            b.extend(spoiler("Also accepted: ", &p.accepted_answers.join(", ")));
         }
         blocks.push(b);
     }
     let mut rest = Vec::new();
     if !c.accepted_answers.is_empty() {
-        rest.push(spoiler("Also accepted: ", &c.accepted_answers.join(", ")));
+        rest.extend(spoiler("Also accepted: ", &c.accepted_answers.join(", ")));
     }
     if !c.fun_fact.is_empty() {
-        rest.push(spoiler("💡 ", &c.fun_fact));
+        rest.extend(spoiler("💡 ", &c.fun_fact));
     }
     if !rest.is_empty() {
         blocks.push(rest);
@@ -180,13 +215,14 @@ pub fn detail_blocks(c: &Content) -> Vec<Vec<String>> {
     blocks
 }
 
-/// The question in short, for a message whose details are posted above it.
-pub fn short_body(c: &Content) -> String {
+/// The question in short, for a message whose details are posted separately;
+/// `place` says where.
+fn short_body(c: &Content, place: &str) -> String {
     let mut h = format!("<b>{}</b>\n", esc(&clip(&c.prompt, NAMES_MAX)));
     if !c.parts.is_empty() {
         h.push_str(&format!("{} parts. ", c.parts.len()));
     }
-    h.push_str("The full question and answers are in the messages above.\n");
+    h.push_str(&format!("The full question and answers are {place}.\n"));
     h
 }
 
@@ -268,20 +304,27 @@ fn card_body(c: &Content) -> String {
 
 /// `body` if it leaves room for the rest of its message; otherwise a short one
 /// and the messages to post before it.
-pub fn fit(body: String, blocks: &[Vec<String>], c: &Content) -> (Vec<String>, String) {
+pub fn fit(
+    body: String,
+    blocks: &[Vec<String>],
+    c: &Content,
+    place: &str,
+) -> (Vec<String>, String) {
     if visible_len(&body) <= BODY_MAX {
         (vec![], body)
     } else {
-        (pack(blocks), short_body(c))
+        (pack(blocks), short_body(c, place))
     }
 }
 
-/// Messages to post before the vote card when the question doesn't fit on it.
-/// Depends on the content alone, so a refreshed card keeps its shape.
+/// Messages to post along with the vote card when the question doesn't fit on
+/// it. Each starts with the question's number, which the card refers to.
 pub fn card_details(qid: i64, c: &Content) -> Vec<String> {
-    let mut blocks = detail_blocks(c);
-    blocks[0].insert(0, format!("#{qid}"));
-    fit(card_body(c), &blocks, c).0
+    fit(card_body(c), &detail_blocks(c), c, "")
+        .0
+        .into_iter()
+        .map(|m| format!("#{qid}\n{m}"))
+        .collect()
 }
 
 pub fn vote_card(d: &CardData) -> OutMessage {
@@ -300,7 +343,8 @@ pub fn vote_card(d: &CardData) -> OutMessage {
         difficulty_stars(c.difficulty),
         esc(&c.language)
     ));
-    h.push_str(&fit(card_body(c), &[], c).1);
+    let place = format!("in the messages marked #{}", d.question_id);
+    h.push_str(&fit(card_body(c), &[], c, &place).1);
     let media = c.all_media().count();
     if media > 0 {
         h.push_str(&format!("📎 {media} media file(s) above\n"));
@@ -643,6 +687,23 @@ pub(crate) mod tests {
                 .iter()
                 .all(|t| visible_len(t) <= MESSAGE_MAX)
         );
+    }
+
+    #[test]
+    fn long_text_is_split_not_cut() {
+        let words = |w: &str, n: usize| vec![w; n].join(" ");
+        let mut c = Content::text(&words("prompt", 600), "A", "misc", "en");
+        c.fun_fact = words("fact", 400);
+        let m = card_details(7, &c);
+        assert!(
+            m.iter()
+                .all(|m| m.starts_with("#7\n") && visible_len(m) <= 4096)
+        );
+        let all = m.join("\n");
+        assert_eq!(all.matches("prompt").count(), 600);
+        assert_eq!(all.matches("fact").count(), 400);
+        assert!(!all.contains('…'));
+        assert_eq!(pieces(&"🧠".repeat(1200)).concat(), "🧠".repeat(1200));
     }
 
     #[test]

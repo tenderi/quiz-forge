@@ -4,7 +4,7 @@
 
 use crate::domain::model::{Content, Kind, MediaKind, MediaRef, Part, format_parts, parse_parts};
 use crate::service::cards::{
-    answer_line, clip, detail_blocks, fit, pack, question_lines, visible_len,
+    answer_line, clip, detail_blocks, fit, pack, question_lines, text_lines, visible_len,
 };
 use crate::service::{Button, esc};
 use serde::{Deserialize, Serialize};
@@ -324,12 +324,12 @@ fn review(w: &Wizard) -> Reply {
             h.push_str(&format!("{label}: {}\n", esc(&v)));
             // the question's own blocks already have these two
             if !matches!(label, "Also accepted" | "Fun fact") {
-                blocks.push(vec![format!("{label}: {}", esc(&clip(&v, 1000)))]);
+                blocks.push(text_lines(&format!("{label}: "), &v, None));
             }
         }
     }
     // The buttons are on the last message, so that one always has to fit.
-    let (before, body) = fit(h, &blocks, c);
+    let (before, body) = fit(h, &blocks, c, "in the messages above");
     let mut fix = vec![b("Question", "edit:prompt")];
     match c.kind {
         Kind::MultiPart => fix.push(b("Parts", "edit:parts")),

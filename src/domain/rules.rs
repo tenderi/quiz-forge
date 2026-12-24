@@ -51,6 +51,15 @@ pub enum RuleError {
 }
 
 impl RuleError {
+    /// Whether attaching a file would fix it.
+    pub fn is_missing_file(&self) -> bool {
+        match self {
+            RuleError::ImageRequired | RuleError::AudioRequired => true,
+            RuleError::Part { error, .. } => error.is_missing_file(),
+            _ => false,
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             RuleError::EmptyPrompt => "The question text is empty.".into(),
@@ -154,6 +163,12 @@ fn is_digits(t: &str) -> bool {
 /// Classifies an answer given its question. See DESIGN.md §4.3 for the rules;
 /// they're heuristics on purpose, and the AI pass catches what they miss.
 pub fn classify_answer(prompt: &str, answer: &str) -> AnswerClass {
+    classify_asked(&[prompt], answer)
+}
+
+/// The same for a question asked in several texts, like a set's shared
+/// question and a part's own.
+fn classify_asked(prompts: &[&str], answer: &str) -> AnswerClass {
     let c = &*C;
     let norm = normalize(answer);
     if c.yes_no.contains(&norm) {
@@ -166,9 +181,14 @@ pub fn classify_answer(prompt: &str, answer: &str) -> AnswerClass {
     if toks.is_empty() {
         return AnswerClass::Plain;
     }
-    let lower_prompt = prompt.to_lowercase();
-    let asks_year = c.year_prompt.iter().any(|r| r.is_match(&lower_prompt));
-    let asks_quantity = c.quantity_prompt.iter().any(|r| r.is_match(&lower_prompt));
+    let prompts: Vec<String> = prompts.iter().map(|p| p.to_lowercase()).collect();
+    let asks = |patterns: &[Regex]| {
+        patterns
+            .iter()
+            .any(|r| prompts.iter().any(|p| r.is_match(p)))
+    };
+    let asks_year = asks(&c.year_prompt);
+    let asks_quantity = asks(&c.quantity_prompt);
 
     let has_digits = toks.iter().any(|t| t.chars().any(|ch| ch.is_ascii_digit()));
     if has_digits && toks.len() <= 4 && toks.iter().any(|t| c.era.contains(*t)) {
@@ -266,7 +286,7 @@ fn check_set(c: &Content) -> RuleReport {
         errors.push(RuleError::TooFewParts);
     }
     for i in 0..c.parts.len() {
-        let r = check(&c.part_view(i));
+        let r = check_one(&c.part_view(i), &c.prompt);
         for e in r.errors {
             if !is_shared(&e) {
                 errors.push(RuleError::Part {
@@ -312,6 +332,11 @@ pub fn check(c: &Content) -> RuleReport {
     if c.is_set() {
         return check_set(c);
     }
+    check_one(c, "")
+}
+
+/// Checks a single question, or a part along with the question it's `under`.
+fn check_one(c: &Content, under: &str) -> RuleReport {
     let mut errors = Vec::new();
     if c.prompt.is_empty() {
         errors.push(RuleError::EmptyPrompt);
@@ -402,7 +427,7 @@ pub fn check(c: &Content) -> RuleReport {
     }
 
     // The two house rules proper.
-    let mut class = classify_answer(&c.prompt, &c.answer);
+    let mut class = classify_asked(&[under, &c.prompt], &c.answer);
     if c.kind == Kind::MultipleChoice {
         let yn = c
             .choices
@@ -762,6 +787,25 @@ mod tests {
         );
         assert_eq!(r.reactions, vec![Reaction::Shame, Reaction::Boo]);
         assert_eq!(r.answer_class, AnswerClass::YesNo);
+    }
+
+    #[test]
+    fn parts_are_judged_by_the_shared_question_too() {
+        let img = Some((1, MediaKind::Image));
+        let mut c = set_of(Kind::Image, vec![part("1889", img), part("1859", img)]);
+        c.parts[0].prompt = Some("Eiffel Tower".into());
+        c.prompt = "In which year was this built?".into();
+        let r = check(&c);
+        assert!(r.ok(), "{r:?}");
+        assert_eq!(r.reactions, vec![Reaction::Boo]);
+        c.prompt = "How many legs?".into();
+        c.parts[0] = part("eight", img);
+        c.parts[0].prompt = Some("Spider".into());
+        c.parts[1] = part("Oslo", img);
+        assert_eq!(
+            check(&c).errors,
+            vec![in_part(1, RuleError::NumericOutsideTiebreaker)]
+        );
     }
 
     #[test]

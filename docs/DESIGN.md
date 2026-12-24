@@ -169,8 +169,9 @@ what `multi_part` is) and `tiebreaker` (it needs a single number).
   set* and *Audio set* take the files in order, then one answer per line; *Choice
   set* takes the questions and answers, then the choices part by part.
 - **Long sets in Telegram:** when a question doesn't fit on its vote card or review
-  screen, it's posted in full first, split between parts, and the message with the
-  buttons only sums it up.
+  screen, it's posted in full, split between parts, and the message with the
+  buttons only sums it up. An edit that changes the text posts it again. A round's
+  media, text and card go out in order: a retry holds back what follows.
 
 ## 5. Workflow
 
@@ -282,6 +283,8 @@ grows past ~50k):
 - `a_sim` = exact match on normalized answers or any accepted answer → 1.0,
   otherwise trigram Jaccard
 - `score = 0.7·q_sim + 0.3·a_sim`
+- A set (§4.5) is also compared part by part, for parts with a prompt of their own.
+  Such a pair only counts when `a_sim = 1.0`, since part prompts can be fragments.
 
 | Band | Condition | Shown as |
 |---|---|---|

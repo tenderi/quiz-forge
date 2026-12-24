@@ -286,13 +286,19 @@ pub fn csv(v: &QuizView) -> String {
                 if c.is_set() {
                     // One row per line of the answer sheet.
                     for i in 0..c.parts.len() {
-                        let p = c.part_view(i);
+                        let mut p = c.part_view(i);
+                        // Those given for the whole set can be for any part.
+                        p.accepted_answers
+                            .extend(c.accepted_answers.iter().cloned());
                         let answer = p.answer.clone();
                         push(format!("{}{}", number(v, s), part_letter(i)), &p, answer);
                     }
                 } else if !c.parts.is_empty() {
                     let answers: Vec<&str> = c.parts.iter().map(|p| p.answer.as_str()).collect();
-                    push(number(v, s), c, answers.join("; "));
+                    let mut all = c.clone();
+                    all.accepted_answers
+                        .extend(c.parts.iter().flat_map(|p| p.accepted_answers.clone()));
+                    push(number(v, s), &all, answers.join("; "));
                 } else {
                     push(number(v, s), c, c.answer.clone());
                 }

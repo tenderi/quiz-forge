@@ -246,6 +246,22 @@ impl Content {
         self.kind != Kind::MultiPart && self.kind.can_have_parts() && !self.parts.is_empty()
     }
 
+    /// The questions asked inside a set, with their answers, for finding
+    /// duplicates. Parts without a prompt of their own ask the shared one.
+    pub fn part_questions(&self) -> Vec<(String, Vec<String>)> {
+        if !self.is_set() {
+            return vec![];
+        }
+        self.parts
+            .iter()
+            .filter_map(|p| {
+                let mut answers = vec![p.answer.clone()];
+                answers.extend(p.accepted_answers.iter().cloned());
+                Some((p.prompt.clone()?, answers))
+            })
+            .collect()
+    }
+
     /// Part `i` of a set as a question of its own, filling what the part
     /// leaves out from the shared question.
     pub fn part_view(&self, i: usize) -> Content {
