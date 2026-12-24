@@ -158,6 +158,7 @@ what `multi_part` is) and `tiebreaker` (it needs a single number).
 - **Inheritance:** whatever a part leaves out (prompt, choices, media) it takes
   from the question. Three pictures can share "Who is this?", and three questions
   can share one picture.
+  Shared choices that every part overrides are dropped.
 - **Rules:** a set has at least two parts, and each part is checked as the question
   it would be on its own, house rules (§4.3) included. Errors name the part.
 - **Derived fields:** `points` is the sum of the parts and `answer` lists their
@@ -167,6 +168,9 @@ what `multi_part` is) and `tiebreaker` (it needs a single number).
 - **Input:** the web form offers three parts and can add more. In the bot, *Image
   set* and *Audio set* take the files in order, then one answer per line; *Choice
   set* takes the questions and answers, then the choices part by part.
+- **Long sets in Telegram:** when a question doesn't fit on its vote card or review
+  screen, it's posted in full first, split between parts, and the message with the
+  buttons only sums it up.
 
 ## 5. Workflow
 

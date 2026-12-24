@@ -1128,6 +1128,49 @@ async fn serve_media(
         .into_response())
 }
 
+// ---------------------------------------------------------------- settings
+
+async fn settings_page(
+    State(app): State<App>,
+    v: Viewer,
+    Query(n): Query<NoticeQ>,
+) -> WebResult<Markup> {
+    let lang = settings::default_language(&app).await?;
+    Ok(page(
+        "Settings",
+        nav(&v, "settings", n.notice.as_deref()),
+        html! {
+            h1 { "Group settings" }
+            form.stack method="post" action="/settings" style="max-width:420px" {
+                label { "Language of new questions"
+                    span.hint { "A code like fi, en or sv. The bot doesn't ask for it; a single question can still use another language." }
+                    input type="text" name="language" value=(lang) required;
+                }
+                div { button.primary type="submit" { "Save" } }
+            }
+            p.small.muted { "Also in Telegram: " code { "/language en" } }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct SettingsF {
+    language: String,
+}
+
+async fn save_settings(
+    State(app): State<App>,
+    v: Viewer,
+    headers: HeaderMap,
+    Form(f): Form<SettingsF>,
+) -> WebResult<Response> {
+    let l = settings::set_default_language(&app, &f.language, v.member(), app.now()).await?;
+    Ok(go(
+        &headers,
+        &with_notice("/settings", &format!("New questions are now in “{l}”.")),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,47 +1243,4 @@ mod tests {
         };
         assert_eq!(g.content("en").theme, "board games");
     }
-}
-
-// ---------------------------------------------------------------- settings
-
-async fn settings_page(
-    State(app): State<App>,
-    v: Viewer,
-    Query(n): Query<NoticeQ>,
-) -> WebResult<Markup> {
-    let lang = settings::default_language(&app).await?;
-    Ok(page(
-        "Settings",
-        nav(&v, "settings", n.notice.as_deref()),
-        html! {
-            h1 { "Group settings" }
-            form.stack method="post" action="/settings" style="max-width:420px" {
-                label { "Language of new questions"
-                    span.hint { "A code like fi, en or sv. The bot doesn't ask for it; a single question can still use another language." }
-                    input type="text" name="language" value=(lang) required;
-                }
-                div { button.primary type="submit" { "Save" } }
-            }
-            p.small.muted { "Also in Telegram: " code { "/language en" } }
-        },
-    ))
-}
-
-#[derive(Deserialize)]
-struct SettingsF {
-    language: String,
-}
-
-async fn save_settings(
-    State(app): State<App>,
-    v: Viewer,
-    headers: HeaderMap,
-    Form(f): Form<SettingsF>,
-) -> WebResult<Response> {
-    let l = settings::set_default_language(&app, &f.language, v.member(), app.now()).await?;
-    Ok(go(
-        &headers,
-        &with_notice("/settings", &format!("New questions are now in “{l}”.")),
-    ))
 }

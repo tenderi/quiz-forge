@@ -3,7 +3,9 @@
 //! the state in `wizard_state` and does whatever the action says.
 
 use crate::domain::model::{Content, Kind, MediaKind, MediaRef, Part, format_parts, parse_parts};
-use crate::service::cards::{answer_line, question_lines};
+use crate::service::cards::{
+    answer_line, clip, detail_blocks, fit, pack, question_lines, visible_len,
+};
 use crate::service::{Button, esc};
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +90,8 @@ pub enum Input {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Reply {
+    /// Messages to send first, when it's all too long for one.
+    pub before: Vec<String>,
     pub html: String,
     pub buttons: Vec<Vec<Button>>,
 }
@@ -108,6 +112,7 @@ fn b(text: &str, data: &str) -> Button {
 
 fn reply(html: impl Into<String>, buttons: Vec<Vec<Button>>) -> Reply {
     Reply {
+        before: vec![],
         html: html.into(),
         buttons,
     }
@@ -171,10 +176,11 @@ pub fn prompt_for(w: &Wizard, themes: &[String]) -> Reply {
                 ),
                 None => (String::new(), &w.draft.answer),
             };
+            let answer = clip(answer, 500);
             reply(
                 format!(
                     "Send the choices{which}, one per line (3–6). One of them must be the answer: <b>{}</b>",
-                    esc(answer)
+                    esc(&answer)
                 ),
                 vec![cancel_row()],
             )
@@ -287,14 +293,15 @@ pub fn prompt_for(w: &Wizard, themes: &[String]) -> Reply {
 
 fn review(w: &Wizard) -> Reply {
     let c = &w.draft;
-    let mut h = format!(
-        "<b>Review</b>\n{} · {} · difficulty {} · {}\n\n<b>{}</b>\n",
+    let title = format!(
+        "<b>Review</b>\n{} · {} · difficulty {} · {}\n\n",
         c.kind.label(),
         esc(&c.theme),
         c.difficulty,
         esc(&c.language),
-        esc(&c.prompt)
     );
+    let mut h = format!("<b>{}</b>\n", esc(&c.prompt));
+    let mut blocks = detail_blocks(c);
     h.push_str(&question_lines(c));
     if c.kind == Kind::MultiPart {
         h.push_str(&format!("Parts:\n{}\n", esc(&format_parts(&c.parts))));
@@ -315,8 +322,14 @@ fn review(w: &Wizard) -> Reply {
     ] {
         if !v.is_empty() {
             h.push_str(&format!("{label}: {}\n", esc(&v)));
+            // the question's own blocks already have these two
+            if !matches!(label, "Also accepted" | "Fun fact") {
+                blocks.push(vec![format!("{label}: {}", esc(&clip(&v, 1000)))]);
+            }
         }
     }
+    // The buttons are on the last message, so that one always has to fit.
+    let (before, body) = fit(h, &blocks, c);
     let mut fix = vec![b("Question", "edit:prompt")];
     match c.kind {
         Kind::MultiPart => fix.push(b("Parts", "edit:parts")),
@@ -334,8 +347,8 @@ fn review(w: &Wizard) -> Reply {
         }
         _ => fix.push(b("Answer", "edit:answer")),
     }
-    reply(
-        h,
+    let mut r = reply(
+        title + &body,
         vec![
             vec![b("🚀 Submit", "submit")],
             fix,
@@ -347,7 +360,9 @@ fn review(w: &Wizard) -> Reply {
             vec![b("Extras", "edit:extras")],
             cancel_row(),
         ],
-    )
+    );
+    r.before = before;
+    r
 }
 
 fn lines(s: &str) -> Vec<String> {
@@ -505,7 +520,8 @@ pub fn step(mut w: Wizard, input: Input, themes: &[String]) -> (Wizard, Reply, A
             } else {
                 &mut w.draft.media
             };
-            if !files.iter().any(|m| m.media_id == media_id) {
+            // In a set every file is a part, even the same picture twice.
+            if w.set || !files.iter().any(|m| m.media_id == media_id) {
                 files.push(MediaRef {
                     media_id,
                     kind,
@@ -683,7 +699,12 @@ pub fn after_refusal(
         Step::Review
     };
     let mut r = prompt_for(&w, themes);
-    r.html = format!("{problems}\n\n{}", r.html);
+    if visible_len(problems) > 1000 {
+        let lines: Vec<String> = problems.lines().map(String::from).collect();
+        r.before.extend(pack(&[lines]));
+    } else {
+        r.html = format!("{problems}\n\n{}", r.html);
+    }
     (w, r)
 }
 
@@ -904,6 +925,44 @@ mod tests {
             );
             assert_eq!((w.step, part_media(&w)), (Step::Review, vec![3, 1]));
         }
+    }
+
+    #[test]
+    fn a_set_keeps_repeated_files_in_place() {
+        let img = |id| file(id, MediaKind::Image);
+        let (w, _) = start("fi", "music");
+        let (w, r, _) = run(
+            w,
+            vec![btn("set:image"), t("Look closely"), img(1), img(2), img(1)],
+        );
+        assert!(r.html.contains("Got 3"));
+        let (w, _, _) = run(
+            w,
+            vec![btn("media_done"), t("Who? :: A\nWho? :: B\nWhere? :: C")],
+        );
+        assert_eq!(part_media(&w), vec![1, 2, 1]);
+    }
+
+    #[test]
+    fn long_reviews_split_and_keep_their_buttons() {
+        use crate::service::cards::MESSAGE_MAX;
+        let (mut w, _) = start("en", "geography");
+        w.set = true;
+        w.step = Step::Review;
+        w.draft = crate::service::cards::tests::long_set(80);
+        w.draft.background = "b".repeat(4000);
+        let r = prompt_for(&w, &themes());
+        assert!(r.before.len() > 1);
+        assert!(r.html.contains("10 parts") && !r.buttons.is_empty());
+        for m in r.before.iter().chain([&r.html]) {
+            assert!(visible_len(m) <= MESSAGE_MAX);
+        }
+        assert!(r.before.join("\n").contains("Background: bbb"));
+        // a long list of problems doesn't push the buttons off either
+        let problems = vec!["⛔ Part 1: The answer must be one of the choices."; 60].join("\n");
+        let (_, r) = after_refusal(w, &problems, false, &themes());
+        assert!(visible_len(&r.html) <= MESSAGE_MAX && r.html.contains("Review"));
+        assert!(r.before.last().unwrap().contains("Part 1"));
     }
 
     #[test]

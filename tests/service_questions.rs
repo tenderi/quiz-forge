@@ -5,7 +5,7 @@ mod common;
 
 use chrono::Duration;
 use common::*;
-use quiz_forge::domain::model::{Field, Kind};
+use quiz_forge::domain::model::{Field, Kind, Part};
 use quiz_forge::domain::rules::RuleError;
 use quiz_forge::domain::voting::{Outcome, Vote};
 use quiz_forge::service::questions::{self, DecideOutcome, EditOutcome, Filter, SubmitOutcome};
@@ -235,6 +235,35 @@ async fn unknown_theme_and_missing_media_are_refused() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_long_set_posts_its_details_before_the_card() {
+    let h = h().await;
+    let a = h.member(1, "Aino").await;
+    let mut c = themed("Pääkaupungit", "", "geography", Kind::MultipleChoice, 3);
+    c.parts = (0..10)
+        .map(|i| Part {
+            prompt: Some(format!("Kysymys {i}?")),
+            answer: format!("{i}A{}", "x".repeat(78)),
+            choices: ["A", "B", "C", "D"]
+                .iter()
+                .map(|l| format!("{i}{l}{}", "x".repeat(78)))
+                .collect(),
+            points: 1,
+            ..Default::default()
+        })
+        .collect();
+    h.submitted(&a, c).await;
+    h.deliver().await;
+    let sent = h.tg.sent.lock().unwrap().clone();
+    assert!(sent.len() > 2);
+    let (card, details) = sent.split_last().unwrap();
+    assert!(card.1.html.contains("10 parts") && card.1.buttons[0].len() == 2);
+    assert!(details.iter().all(|(_, m)| m.buttons.is_empty()));
+    for (_, m) in &sent {
+        assert!(quiz_forge::service::cards::visible_len(&m.html) <= 4096);
+    }
 }
 
 #[tokio::test]

@@ -781,6 +781,14 @@ mod tests {
         );
         c.choices = abc("Riga Tallinn Vilnius");
         assert!(check(&c).ok(), "shared choices fill in");
+        // a shared list is checked through the part that uses it…
+        c.choices = abc("Yes No");
+        assert!(check(&c).errors.contains(&in_part(2, RuleError::YesNo)));
+        // …and dropped when none does, so nobody sees it
+        c.parts[1].choices = abc("Riga Tallinn Vilnius");
+        let c = c.normalized();
+        assert!(c.choices.is_empty());
+        assert!(check(&c).ok());
 
         for kind in [Kind::Text, Kind::Tiebreaker] {
             let c = set_of(kind, vec![part("Oslo", None), part("Riga", None)]);

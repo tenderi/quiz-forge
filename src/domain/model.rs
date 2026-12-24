@@ -201,6 +201,10 @@ impl Content {
         self.parts.retain(|p| !p.is_blank());
         if self.kind.can_have_parts() && !self.parts.is_empty() {
             self.points = self.parts.iter().map(|p| p.points).sum();
+            // Shared choices that no part uses would still be shown, unchecked.
+            if self.is_set() && self.parts.iter().all(|p| !p.choices.is_empty()) {
+                self.choices.clear();
+            }
             // A set's answer is always its parts' answers; a multi-part
             // question may word its own.
             if self.answer.is_empty() || self.is_set() {

@@ -438,6 +438,17 @@ async fn open_round(
         )
         .await?;
     }
+    for (i, html) in cards::card_details(qid, c).into_iter().enumerate() {
+        enqueue(
+            conn,
+            &Outgoing::Group {
+                msg: OutMessage::text(html),
+            },
+            Some(&format!("details:q{qid}:r{round}:{i}")),
+            now,
+        )
+        .await?;
+    }
     enqueue(
         conn,
         &Outgoing::VoteCard {
