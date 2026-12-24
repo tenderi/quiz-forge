@@ -6,7 +6,7 @@ use super::outbox::{Outgoing, enqueue};
 use super::{App, AppError, Button, OutMessage, Result, cards, esc};
 use crate::db::{parse_ts, ts};
 use crate::domain::dedupe::{self, Candidate, Match};
-use crate::domain::model::{Content, Field, Kind, MediaKind, Patch};
+use crate::domain::model::{Content, Field, Kind, MediaKind, Patch, part_letter};
 use crate::domain::proposals::{self, AuthorEdit, ProposalView, Rebase, Status};
 use crate::domain::rules::{self, AnswerClass, Reaction, RuleReport};
 use crate::domain::voting::{Outcome, Round, Vote};
@@ -207,7 +207,7 @@ async fn duplicates(
 
 /// Media references must point at stored files of the right kind.
 async fn check_media(conn: &mut SqliteConnection, c: &Content) -> Result<()> {
-    for m in &c.media {
+    for (_, m) in c.all_media() {
         let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM media WHERE id = ?")
             .bind(m.media_id)
             .fetch_optional(&mut *conn)
@@ -415,13 +415,15 @@ async fn open_round(
     .bind(ts(closes))
     .execute(&mut *conn)
     .await?;
-    for (i, m) in c.media.iter().enumerate() {
+    let total = c.all_media().count();
+    for (i, (part, m)) in c.all_media().enumerate() {
+        let part = part.map(part_letter).unwrap_or_default();
         let sha: String = sqlx::query_scalar("SELECT sha256 FROM media WHERE id = ?")
             .bind(m.media_id)
             .fetch_one(&mut *conn)
             .await?;
         let msg = OutMessage {
-            html: format!("#{qid} · media {}/{}", i + 1, c.media.len()),
+            html: format!("#{qid}{part} · media {}/{total}", i + 1),
             buttons: vec![],
             file: Some(super::telegram::Attachment {
                 path: super::media::path_for(app, &sha),

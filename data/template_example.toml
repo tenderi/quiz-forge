@@ -2,6 +2,8 @@
 # entries; `count` repeats a slot. Every slot field is optional:
 #   kind        text | multiple_choice | multi_part | image | audio | tiebreaker
 #               (tiebreakers only fill slots that ask for them)
+#   parts       exactly this many parts, e.g. 3 for sets of three;
+#               0 for single questions only
 #   theme       a theme name, or "$x": one theme chosen by the fill and shared
 #               by every slot in this round that says "$x"
 #   themes      any one of a list of themes

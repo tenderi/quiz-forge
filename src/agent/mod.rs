@@ -62,7 +62,10 @@ async fn input_for(app: &App, qid: i64) -> Result<ReviewInput> {
     let (version_id, content, neighbours) = reviews::context(app, qid, NEIGHBOURS).await?;
     let mut images = Vec::new();
     if app.cfg.agent.send_media {
-        for m in content.media.iter().filter(|m| m.kind == MediaKind::Image) {
+        for (_, m) in content
+            .all_media()
+            .filter(|(_, m)| m.kind == MediaKind::Image)
+        {
             let row = media::get(app, m.media_id).await?;
             if let Ok(bytes) = tokio::fs::read(media::path_for(app, &row.sha256)).await {
                 images.push((

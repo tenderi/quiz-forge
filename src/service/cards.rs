@@ -4,7 +4,7 @@ use super::questions::{self, round_row, round_votes};
 use super::{App, Button, OutMessage, Result, esc};
 use crate::db::parse_ts;
 use crate::domain::dedupe::{Band, Match};
-use crate::domain::model::{Content, Kind};
+use crate::domain::model::{Content, Kind, part_letter};
 use crate::domain::rules::Reaction;
 use crate::domain::text::stable_pick;
 use crate::domain::voting::Vote;
@@ -65,6 +65,58 @@ fn difficulty_stars(d: u8) -> String {
     "★".repeat(d as usize) + &"☆".repeat(5usize.saturating_sub(d as usize))
 }
 
+fn choice_lines(choices: &[String], indent: &str) -> String {
+    choices
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| format!("{indent}{}) {}\n", (b'A' + i as u8) as char, esc(ch)))
+        .collect()
+}
+
+/// What is asked, under the prompt: choices, and a set's own part prompts.
+pub fn question_lines(c: &Content) -> String {
+    let mut h = String::new();
+    if c.kind == Kind::MultipleChoice {
+        h.push_str(&choice_lines(&c.choices, ""));
+    }
+    if c.is_set() {
+        for (i, p) in c.parts.iter().enumerate() {
+            if p.prompt.is_some() || !p.choices.is_empty() {
+                let prompt = p.prompt.as_deref().unwrap_or("");
+                h.push_str(&format!("{}) {}\n", part_letter(i), esc(prompt)));
+                h.push_str(&choice_lines(&p.choices, "   "));
+            }
+        }
+    }
+    h
+}
+
+/// The answer, or every part's answer with its points.
+pub fn answer_line(c: &Content) -> String {
+    if c.parts.is_empty() {
+        return esc(&c.answer);
+    }
+    let parts: Vec<String> = c
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let pre = if c.is_set() {
+                format!("{}) ", part_letter(i))
+            } else {
+                p.prompt
+                    .as_ref()
+                    .map(|x| format!("{}: ", esc(x)))
+                    .unwrap_or_default()
+            };
+            let mut answers = vec![esc(&p.answer)];
+            answers.extend(p.accepted_answers.iter().map(|a| esc(a)));
+            format!("{pre}{} ({}p)", answers.join(" / "), p.points)
+        })
+        .collect();
+    parts.join("; ")
+}
+
 pub fn vote_card(d: &CardData) -> OutMessage {
     let c = &d.content;
     let mut h = String::new();
@@ -82,33 +134,15 @@ pub fn vote_card(d: &CardData) -> OutMessage {
         esc(&c.language)
     ));
     h.push_str(&format!("<b>{}</b>\n", esc(&c.prompt)));
-    if c.kind == Kind::MultipleChoice {
-        for (i, ch) in c.choices.iter().enumerate() {
-            h.push_str(&format!("{}) {}\n", (b'A' + i as u8) as char, esc(ch)));
-        }
+    h.push_str(&question_lines(c));
+    let media = c.all_media().count();
+    if media > 0 {
+        h.push_str(&format!("📎 {media} media file(s) above\n"));
     }
-    if !c.media.is_empty() {
-        h.push_str(&format!("📎 {} media file(s) above\n", c.media.len()));
-    }
-    if c.kind == Kind::MultiPart {
-        let parts: Vec<String> = c
-            .parts
-            .iter()
-            .map(|p| match &p.prompt {
-                Some(pp) => format!("{}: {} ({}p)", esc(pp), esc(&p.answer), p.points),
-                None => format!("{} ({}p)", esc(&p.answer), p.points),
-            })
-            .collect();
-        h.push_str(&format!(
-            "\nAnswer: <tg-spoiler>{}</tg-spoiler>\n",
-            parts.join("; ")
-        ));
-    } else {
-        h.push_str(&format!(
-            "\nAnswer: <tg-spoiler>{}</tg-spoiler>\n",
-            esc(&c.answer)
-        ));
-    }
+    h.push_str(&format!(
+        "\nAnswer: <tg-spoiler>{}</tg-spoiler>\n",
+        answer_line(c)
+    ));
     if !c.accepted_answers.is_empty() {
         let alts: Vec<String> = c.accepted_answers.iter().map(|a| esc(a)).collect();
         h.push_str(&format!(
@@ -246,14 +280,10 @@ pub fn question_text(qid: i64, c: &Content) -> String {
         c.kind.label(),
         esc(&c.prompt)
     );
-    if c.kind == Kind::MultipleChoice {
-        for (i, ch) in c.choices.iter().enumerate() {
-            h.push_str(&format!("{}) {}\n", (b'A' + i as u8) as char, esc(ch)));
-        }
-    }
+    h.push_str(&question_lines(c));
     h.push_str(&format!(
         "Answer: <tg-spoiler>{}</tg-spoiler>",
-        esc(&c.answer)
+        answer_line(c)
     ));
     if !c.fun_fact.is_empty() {
         h.push_str(&format!(
@@ -344,17 +374,48 @@ mod tests {
                 prompt: Some("North".into()),
                 answer: "Oulu".into(),
                 points: 1,
+                ..Default::default()
             },
             Part {
                 prompt: None,
                 answer: "Turku".into(),
                 points: 2,
+                ..Default::default()
             },
         ];
         let m = vote_card(&d);
         assert!(m.html.contains("North: Oulu (1p); Turku (2p)"));
         let t = question_text(7, &d.content);
         assert!(t.contains("#7") && t.contains("💡"));
+    }
+
+    #[test]
+    fn sets_letter_their_parts() {
+        let mut d = data();
+        d.content.kind = Kind::MultipleChoice;
+        d.content.parts = vec![
+            Part {
+                prompt: Some("Norway's <capital>?".into()),
+                answer: "Oslo".into(),
+                accepted_answers: vec!["Christiania".into()],
+                choices: vec!["Oslo".into(), "Bergen".into(), "Moss".into()],
+                points: 1,
+                ..Default::default()
+            },
+            Part {
+                answer: "Riga".into(),
+                points: 2,
+                ..Default::default()
+            },
+        ];
+        let m = vote_card(&d);
+        assert!(
+            m.html
+                .contains("a) Norway's &lt;capital&gt;?\n   A) Oslo\n"),
+            "{}",
+            m.html
+        );
+        assert!(m.html.contains("a) Oslo / Christiania (1p); b) Riga (2p)"));
     }
 
     #[test]

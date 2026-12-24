@@ -9,7 +9,7 @@ mod quizzes;
 use crate::service::auth::{self, Session};
 use crate::service::{App, AppError};
 use axum::Router;
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -18,7 +18,18 @@ use maud::html;
 
 pub const COOKIE: &str = "qf_session";
 
+/// Room for a set's worth of files at the size cap in one form. Each file is
+/// still checked against its own cap when it's stored.
+fn upload_limit(app: &App) -> usize {
+    let file = app
+        .cfg
+        .media_max_image_bytes
+        .max(app.cfg.media_max_audio_bytes);
+    file as usize * questions::SET_SIZE + 1024 * 1024
+}
+
 pub fn router(app: App) -> Router {
+    let limit = upload_limit(&app);
     Router::new()
         .route("/", get(questions::dashboard))
         .route("/healthz", get(|| async { "ok" }))
@@ -27,7 +38,7 @@ pub fn router(app: App) -> Router {
         .route("/login", get(login_help))
         .route("/login/{token}", get(login))
         .route("/logout", post(logout))
-        .merge(questions::routes())
+        .merge(questions::routes().layer(DefaultBodyLimit::max(limit)))
         .merge(quizzes::routes())
         .merge(print::routes())
         .layer(middleware::from_fn_with_state(app.clone(), csrf))

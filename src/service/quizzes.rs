@@ -242,6 +242,7 @@ async fn load_cands(
         cands.push(Cand {
             question_id: qid,
             kind: c.kind,
+            parts: c.parts.len(),
             theme: c.theme.clone(),
             difficulty: c.difficulty,
             tags: c.tags.clone(),

@@ -46,6 +46,12 @@ impl Kind {
             Kind::Tiebreaker => "Tiebreaker",
         }
     }
+
+    /// Whether a question of this kind can be a set of related parts. A plain
+    /// text set is what `multi_part` is; a tiebreaker needs one number.
+    pub fn can_have_parts(self) -> bool {
+        !matches!(self, Kind::Text | Kind::Tiebreaker)
+    }
 }
 
 impl fmt::Display for Kind {
@@ -64,12 +70,38 @@ impl FromStr for Kind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One part of a set. What a part leaves out (prompt, choices, media) it takes
+/// from its question; see [`Content::part_view`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     pub answer: String,
     pub points: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_answers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<MediaRef>,
+}
+
+impl Part {
+    fn is_blank(&self) -> bool {
+        self.prompt.is_none()
+            && self.answer.is_empty()
+            && self.accepted_answers.is_empty()
+            && self.choices.is_empty()
+            && self.media.is_empty()
+    }
+}
+
+/// `a`, `b`, … for the part at `i`, as printed after the question number.
+pub fn part_letter(i: usize) -> String {
+    match u8::try_from(i) {
+        Ok(i) if i < 26 => char::from(b'a' + i).to_string(),
+        _ => format!("-{}", i + 1),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,16 +190,20 @@ impl Content {
         self.choices = clean_list(self.choices);
         for p in &mut self.parts {
             p.answer = p.answer.trim().to_string();
+            p.accepted_answers = clean_list(std::mem::take(&mut p.accepted_answers));
+            p.choices = clean_list(std::mem::take(&mut p.choices));
             p.prompt = p
                 .prompt
                 .take()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
         }
-        self.parts.retain(|p| !p.answer.is_empty());
-        if self.kind == Kind::MultiPart && !self.parts.is_empty() {
+        self.parts.retain(|p| !p.is_blank());
+        if self.kind.can_have_parts() && !self.parts.is_empty() {
             self.points = self.parts.iter().map(|p| p.points).sum();
-            if self.answer.is_empty() {
+            // A set's answer is always its parts' answers; a multi-part
+            // question may word its own.
+            if self.answer.is_empty() || self.is_set() {
                 let answers: Vec<&str> = self.parts.iter().map(|p| p.answer.as_str()).collect();
                 self.answer = answers.join(", ");
             }
@@ -189,11 +225,53 @@ impl Content {
         self
     }
 
-    /// All answers a host should accept, canonical first.
+    /// All answers a host should accept, canonical first, then each part's.
     pub fn all_answers(&self) -> Vec<&str> {
         let mut v = vec![self.answer.as_str()];
         v.extend(self.accepted_answers.iter().map(String::as_str));
+        for p in &self.parts {
+            v.push(p.answer.as_str());
+            v.extend(p.accepted_answers.iter().map(String::as_str));
+        }
         v
+    }
+
+    /// A set: several image, audio or multiple-choice questions on one theme,
+    /// submitted, voted on and placed in a quiz as one question.
+    pub fn is_set(&self) -> bool {
+        self.kind != Kind::MultiPart && self.kind.can_have_parts() && !self.parts.is_empty()
+    }
+
+    /// Part `i` of a set as a question of its own, filling what the part
+    /// leaves out from the shared question.
+    pub fn part_view(&self, i: usize) -> Content {
+        let p = &self.parts[i];
+        let mut c = self.clone();
+        c.parts = vec![];
+        c.answer = p.answer.clone();
+        c.accepted_answers = p.accepted_answers.clone();
+        c.points = p.points;
+        if let Some(x) = &p.prompt {
+            c.prompt = x.clone();
+        }
+        if !p.choices.is_empty() {
+            c.choices = p.choices.clone();
+        }
+        if !p.media.is_empty() {
+            c.media = p.media.clone();
+        }
+        c
+    }
+
+    /// Every media file with the part it belongs to (`None`: the question
+    /// itself), in the order it's shown.
+    pub fn all_media(&self) -> impl Iterator<Item = (Option<usize>, &MediaRef)> {
+        self.media.iter().map(|m| (None, m)).chain(
+            self.parts
+                .iter()
+                .enumerate()
+                .flat_map(|(i, p)| p.media.iter().map(move |m| (Some(i), m))),
+        )
     }
 }
 
@@ -220,6 +298,7 @@ pub fn parse_parts(s: &str) -> Vec<Part> {
                 prompt,
                 answer,
                 points,
+                ..Default::default()
             }
         })
         .collect()
@@ -460,16 +539,19 @@ mod tests {
                 prompt: Some("  ".into()),
                 answer: " A ".into(),
                 points: 1,
+                ..Default::default()
             },
             Part {
                 prompt: None,
                 answer: "B".into(),
                 points: 2,
+                ..Default::default()
             },
             Part {
                 prompt: None,
                 answer: " ".into(),
                 points: 5,
+                ..Default::default()
             },
         ];
         let n = c.normalized();
@@ -477,6 +559,69 @@ mod tests {
         assert_eq!(n.parts[0].prompt, None);
         assert_eq!(n.parts[0].answer, "A");
         assert_eq!(n.points, 3);
+    }
+
+    #[test]
+    fn parts_of_a_set_inherit_and_keep_their_own() {
+        let img = |id| MediaRef {
+            media_id: id,
+            kind: MediaKind::Image,
+            start_s: None,
+            end_s: None,
+        };
+        let mut c = sample();
+        c.kind = Kind::Image;
+        c.prompt = "Name the composer".into();
+        c.answer = "stale".into();
+        c.media = vec![img(9)];
+        c.parts = vec![
+            Part {
+                answer: "Sibelius".into(),
+                accepted_answers: vec![" Jean Sibelius ".into(), "".into()],
+                points: 1,
+                media: vec![img(1)],
+                ..Default::default()
+            },
+            Part {
+                prompt: Some("And her?".into()),
+                answer: "Saariaho".into(),
+                points: 2,
+                ..Default::default()
+            },
+            // an uploaded picture isn't dropped just because its answer is missing
+            Part {
+                points: 1,
+                media: vec![img(3)],
+                ..Default::default()
+            },
+        ];
+        let c = c.normalized();
+        assert!(c.is_set());
+        assert_eq!(c.parts.len(), 3);
+        assert_eq!(c.points, 4);
+        assert!(c.answer.starts_with("Sibelius, Saariaho"));
+        assert_eq!(c.parts[0].accepted_answers, vec!["Jean Sibelius"]);
+        let (a, b) = (c.part_view(0), c.part_view(1));
+        assert_eq!(
+            (a.prompt.as_str(), a.media[0].media_id),
+            ("Name the composer", 1)
+        );
+        assert_eq!((b.prompt.as_str(), b.media[0].media_id), ("And her?", 9));
+        assert!(a.parts.is_empty());
+        let ids: Vec<_> = c.all_media().map(|(p, m)| (p, m.media_id)).collect();
+        assert_eq!(ids, vec![(None, 9), (Some(0), 1), (Some(2), 3)]);
+        assert!(c.all_answers().contains(&"Jean Sibelius"));
+        assert_eq!(
+            (part_letter(0), part_letter(26)),
+            ("a".into(), "-27".into())
+        );
+    }
+
+    #[test]
+    fn old_parts_json_still_reads_and_writes_the_same() {
+        let old = r#"{"answer":"Oslo","points":1}"#;
+        let p: Part = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&p).unwrap(), old);
     }
 
     #[test]

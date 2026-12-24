@@ -185,6 +185,40 @@ async fn wizard_with_pictures() {
 }
 
 #[tokio::test]
+async fn wizard_posts_an_image_set() {
+    let h = h().await;
+    let a = user(1, "Aino");
+    say(&h, Chat::Private, &a, "/add").await;
+    press(&h, &a, "w:set:image").await;
+    say(&h, Chat::Private, &a, "Nimeä säveltäjät").await;
+    for i in 0..3u8 {
+        let m = media::store(&h.app, &[PNG, &[i]].concat(), 1, h.now)
+            .await
+            .unwrap();
+        on_media(&h.app, &a, m.id, MediaKind::Image, h.now)
+            .await
+            .unwrap();
+    }
+    press(&h, &a, "w:media_done").await;
+    say(&h, Chat::Private, &a, "Sibelius\nMerikanto\nSaariaho").await;
+    press(&h, &a, "w:diff:3").await;
+    press(&h, &a, "w:theme:0").await;
+    press(&h, &a, "w:review").await;
+    let r = press(&h, &a, "w:submit").await;
+    assert!(r.sends[0].1.html.contains("Submitted"));
+
+    // One question, one vote card, under its three lettered pictures.
+    assert_eq!(h.count("SELECT count(*) FROM question").await, 1);
+    h.deliver().await;
+    let group = h.group_texts();
+    assert_eq!(group.len(), 4, "{group:?}");
+    assert_eq!(group[0], "#1a · media 1/3");
+    assert_eq!(group[2], "#1c · media 3/3");
+    assert!(group[3].contains("3 media file(s) above"));
+    assert!(group[3].contains("a) Sibelius (1p); b) Merikanto (1p); c) Saariaho (1p)"));
+}
+
+#[tokio::test]
 async fn votes_proposals_and_private_commands() {
     let h = h().await;
     let a = user(1, "Aino");

@@ -103,20 +103,26 @@ impl Client {
     }
 
     async fn post_multipart(&self, path: &str, fields: &[(&str, &str)], files: &[&[u8]]) -> Res {
+        let mut all: Vec<(&str, &[u8])> = fields.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+        all.extend(files.iter().map(|f| ("files", *f)));
+        self.post_ordered(path, &all).await
+    }
+
+    /// Multipart fields in page order; names ending in `files` are uploads.
+    async fn post_ordered(&self, path: &str, fields: &[(&str, &[u8])]) -> Res {
         let b = "XBOUNDARYX";
         let mut body: Vec<u8> = Vec::new();
         for (k, v) in fields {
+            let file = if k.ends_with("files") {
+                "; filename=\"f\"\r\nContent-Type: application/octet-stream"
+            } else {
+                ""
+            };
             body.extend(
-                format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"{file}\r\n\r\n")
                     .as_bytes(),
             );
-        }
-        for (i, f) in files.iter().enumerate() {
-            body.extend(
-                format!("--{b}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"f{i}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
-                    .as_bytes(),
-            );
-            body.extend(*f);
+            body.extend(*v);
             body.extend(b"\r\n");
         }
         body.extend(format!("--{b}--\r\n").as_bytes());
@@ -440,6 +446,170 @@ async fn image_upload_and_media_serving() {
         )
         .await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn image_set_from_form_to_printouts() {
+    let mut h = h().await;
+    fixed_clock(&mut h);
+    let a = h.member(1, "Aino").await;
+    let b = h.member(2, "Bo").await;
+    let c = login(&h, &a).await;
+    let form = c.get("/questions/new").await.body;
+    assert_eq!(form.matches("name=\"part\"").count(), 3);
+    assert!(c.get("/questions/part").await.body.contains("part_files"));
+
+    // Bigger than axum's default 2 MB limit, as three photos would be.
+    let pics: Vec<Vec<u8>> = (0..3u8)
+        .map(|i| [PNG, &vec![i; 1024 * 1024]].concat())
+        .collect();
+    let shared: Vec<(&str, &[u8])> = vec![
+        ("kind", b"image"),
+        ("prompt", "Nimeä säveltäjät".as_bytes()),
+        ("answer", b""),
+        ("difficulty", b"3"),
+        ("theme", b"music"),
+        ("language", b"fi"),
+    ];
+    let with_answers = |answers: [&'static str; 3]| {
+        let mut f = shared.clone();
+        for (i, x) in answers.into_iter().enumerate() {
+            f.push(("part", b"1"));
+            f.push(("part_answer", x.as_bytes()));
+            f.push(("part_files", &pics[i]));
+        }
+        f.push(("part", b"1")); // an untouched part is dropped
+        f.push(("part_points", b"1"));
+        f
+    };
+
+    // The live check knows a picture is on its way, and names the part at fault.
+    let chk = c
+        .post_ordered(
+            "/questions/check",
+            &with_answers(["Sibelius", "", "Saariaho"]),
+        )
+        .await;
+    assert!(
+        chk.body.contains("Part 2: The answer is empty"),
+        "{}",
+        chk.body
+    );
+    assert!(!chk.body.contains("needs at least one image"));
+    assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
+
+    // A refusal keeps the uploads with their parts.
+    let res = c
+        .post_ordered("/questions", &with_answers(["Sibelius", "", "Saariaho"]))
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.body.matches("name=\"part_media\"").count(), 3);
+
+    let res = c
+        .post_ordered(
+            "/questions",
+            &with_answers(["Sibelius", "Merikanto", "Saariaho"]),
+        )
+        .await;
+    assert!(
+        res.header("hx-redirect").starts_with("/questions/1"),
+        "{}",
+        res.body
+    );
+    let d = questions::detail(&h.app, 1).await.unwrap();
+    let content = d.current.content;
+    assert_eq!((content.parts.len(), content.points), (3, 3));
+    assert_eq!(content.answer, "Sibelius, Merikanto, Saariaho");
+    let ids: Vec<i64> = content.all_media().map(|(_, m)| m.media_id).collect();
+    let page = c.get("/questions/1").await.body;
+    assert!(page.contains("set · 3 parts"));
+    for id in &ids {
+        assert!(page.contains(&format!("/media/{id}")));
+    }
+
+    // Saving the edit form untouched changes nothing.
+    let boxes: Vec<String> = ids.iter().map(|i| format!("{i}:image")).collect();
+    let mut f = shared.clone();
+    for (x, m) in ["Sibelius", "Merikanto", "Saariaho"].iter().zip(&boxes) {
+        f.push(("part", b"1"));
+        f.push(("part_answer", x.as_bytes()));
+        f.push(("part_media", m.as_bytes()));
+    }
+    let res = c.post_ordered("/questions/1/edit", &f).await;
+    assert!(res.header("hx-redirect").contains("Nothing+changed"));
+
+    // One slot in a quiz, three lines on paper.
+    questions::vote(
+        &h.app,
+        1,
+        None,
+        &b,
+        quiz_forge::domain::voting::Vote::Yes,
+        h.now,
+    )
+    .await
+    .unwrap();
+    let tpl = "name = \"Sets\"\n[[round]]\ntitle = \"Pictures\"\n[[round.slot]]\nkind = \"image\"\nparts = 3\n";
+    c.post_form("/templates", &[("body", tpl)]).await;
+    c.post_form(
+        "/quizzes",
+        &[("template_id", "1"), ("name", "Friday"), ("seed", "abc")],
+    )
+    .await;
+    c.post_form("/quizzes/1/freeze", &[]).await;
+    let host = c.get("/quizzes/1/print/host").await.body;
+    assert!(host.contains("b) ") && host.contains("→ Merikanto (1 p)"));
+    let sheets = c.get("/quizzes/1/print/sheets").await.body;
+    assert_eq!(sheets.matches("class=\"line\"").count(), 3);
+    assert!(sheets.contains("1.1a") && sheets.contains("1.1c"));
+    let handout = c.get("/quizzes/1/print/pictures").await.body;
+    assert_eq!(handout.matches("class=\"pic\"").count(), 3);
+    assert!(handout.contains("1.1b") && !handout.contains("Merikanto"));
+    let present = c.get("/quizzes/1/present").await.body;
+    assert_eq!(present.matches("<img").count(), 3);
+    let csv = c.get("/quizzes/1/answers.csv").await.body;
+    assert!(
+        csv.contains("1.1b,Pictures,Nimeä säveltäjät,Merikanto,,1"),
+        "{csv}"
+    );
+}
+
+#[tokio::test]
+async fn multiple_choice_set_through_the_web() {
+    let mut h = h().await;
+    fixed_clock(&mut h);
+    let a = h.member(1, "Aino").await;
+    let c = login(&h, &a).await;
+    let mut f = q_fields("Pääkaupungit", "");
+    f[0] = ("kind", "multiple_choice");
+    for (q, x, ch) in [
+        ("Norja?", "Oslo", "Oslo\nBergen\nMoss"),
+        ("Latvia?", "Riga", "Riga\nTallinna\nVilna"),
+    ] {
+        f.extend([
+            ("part", "1"),
+            ("part_prompt", q),
+            ("part_answer", x),
+            ("part_choices", ch),
+            ("part_accepted", "Kaupunki"),
+            ("part_points", "2"),
+        ]);
+    }
+    let res = c.post_multipart("/questions", &f, &[]).await;
+    assert!(res.header("hx-redirect").starts_with("/questions/1"));
+    let page = c.get("/questions/1").await.body;
+    for s in ["Norja?", "Bergen", "Vilna", "also accepted: Kaupunki"] {
+        assert!(page.contains(s), "{s}");
+    }
+    let edit = c.get("/questions/1/edit").await.body;
+    assert_eq!(edit.matches("name=\"part\"").count(), 2);
+    assert!(edit.contains("Riga\nTallinna\nVilna"));
+
+    // Text questions with parts are told which kind to use.
+    f[0] = ("kind", "text");
+    let res = c.post_multipart("/questions", &f, &[]).await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(res.body.contains("use the multi-part kind"));
 }
 
 #[tokio::test]

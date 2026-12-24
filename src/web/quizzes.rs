@@ -1,6 +1,6 @@
 //! Templates, the quiz builder, events and players.
 
-use super::layout::{Nav, answer_block, meta_chips, page, status_badge};
+use super::layout::{Nav, answer_block, meta_chips, page, set_view, status_badge};
 use super::questions::NoticeQ;
 use super::{Viewer, WebResult, go, with_notice};
 use crate::domain::quizfill::Template;
@@ -290,6 +290,7 @@ fn slot_row(quiz_id: i64, frozen: bool, s: &SlotView, n: usize) -> Markup {
                 @if let (Some(qid), Some(c)) = (s.question_id, &s.content) {
                     div.row { a href={"/questions/" (qid)} { "#" (qid) } (meta_chips(c)) @if let Some(st) = &s.status { @if st != "accepted" { (status_badge(st)) } } }
                     div { (c.prompt) }
+                    (set_view(c))
                     (answer_block(c, false))
                     @for w in &s.warnings { p.small.warnbox { (w) } }
                     @if s.newer_available { p.small.warnbox { "A newer version of this question exists." } }

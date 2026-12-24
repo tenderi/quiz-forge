@@ -6,6 +6,9 @@ a small web app.
 - **Submit** questions with rich metadata: difficulty, theme, kind (text,
   multiple choice, multi-part, image, audio, tiebreaker), background story, fun
   fact, host notes, sources and tags. Use the bot's `/add` wizard or the web form.
+- **Sets**: several related questions posted as one, such as three pictures on one
+  theme. Works for image, audio and multiple-choice questions; multi-part does the
+  same for plain text. A set gets one vote and takes one slot in a quiz.
 - **Duplicate warnings** at submission (they never block).
 - **Voting**: a question is in as soon as another member approves it (and the
   ✅ outnumber the ❌); it's out if the voting window runs out first.

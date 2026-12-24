@@ -2,7 +2,8 @@
 //! machine: (state, input) → (state, reply, action). The Telegram glue stores
 //! the state in `wizard_state` and does whatever the action says.
 
-use crate::domain::model::{Content, Kind, MediaKind, MediaRef, format_parts, parse_parts};
+use crate::domain::model::{Content, Kind, MediaKind, MediaRef, Part, format_parts, parse_parts};
+use crate::service::cards::{answer_line, question_lines};
 use crate::service::{Button, esc};
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,42 @@ pub struct Wizard {
     /// Editing one field from the review screen: go back there afterwards.
     #[serde(default)]
     pub back_to_review: bool,
+    /// Building a set of related questions rather than a single one.
+    #[serde(default)]
+    pub set: bool,
+    /// A set's files in the order sent; the n-th belongs to the n-th part.
+    #[serde(default)]
+    pub set_media: Vec<MediaRef>,
+}
+
+impl Wizard {
+    fn has_media(&self) -> bool {
+        matches!(self.draft.kind, Kind::Image | Kind::Audio)
+    }
+
+    /// The first part of a multiple-choice set still waiting for its choices.
+    fn part_without_choices(&self) -> Option<usize> {
+        (self.set && self.draft.kind == Kind::MultipleChoice)
+            .then(|| self.draft.parts.iter().position(|p| p.choices.is_empty()))
+            .flatten()
+    }
+
+    /// Takes the parts as typed. Files go by position, and choices stay with a
+    /// part whose answer is still among them, so fixing a typo doesn't mean
+    /// typing them all again.
+    fn set_parts(&mut self, mut parts: Vec<Part>) {
+        for (i, p) in parts.iter_mut().enumerate() {
+            p.media = self.set_media.get(i).cloned().into_iter().collect();
+            if let Some(old) = self.draft.parts.get(i)
+                && old.choices.contains(&p.answer)
+            {
+                p.choices = old.choices.clone();
+            }
+        }
+        self.draft.parts = parts;
+        self.draft.answer.clear();
+        self.draft = self.draft.clone().normalized();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +122,8 @@ pub fn start(default_language: &str, default_theme: &str) -> (Wizard, Reply) {
         step: Step::Kind,
         draft: Content::text("", "", default_theme, default_language),
         back_to_review: false,
+        set: false,
+        set_media: vec![],
     };
     let r = prompt_for(&w, &[]);
     (w, r)
@@ -103,22 +142,52 @@ pub fn prompt_for(w: &Wizard, themes: &[String]) -> Reply {
                 })
                 .collect();
             let mut rows = rows;
+            rows.push(vec![
+                b("Image set", "set:image"),
+                b("Audio set", "set:audio"),
+                b("Choice set", "set:multiple_choice"),
+            ]);
             rows.push(cancel_row());
             reply(
-                "New question. What kind is it?\n<i>Remember: no yes/no questions, and numbers only in tiebreakers (years are fine).</i>",
+                "New question. What kind is it? A set is several related questions on one theme, posted together.\n<i>Remember: no yes/no questions, and numbers only in tiebreakers (years are fine).</i>",
                 rows,
             )
         }
         Step::Prompt => reply(
-            "Send the question, as you'd read it out.",
+            if w.set {
+                "Send the question the whole set shares, as you'd read it out (“Name these composers”)."
+            } else {
+                "Send the question, as you'd read it out."
+            },
             vec![cancel_row()],
         ),
         Step::Answer => reply("Send the answer.", vec![cancel_row()]),
-        Step::Choices => reply(
+        Step::Choices => {
+            let part = w.part_without_choices();
+            let (which, answer) = match part {
+                Some(i) => (
+                    format!(" for part {} of {}", i + 1, w.draft.parts.len()),
+                    &w.draft.parts[i].answer,
+                ),
+                None => (String::new(), &w.draft.answer),
+            };
+            reply(
+                format!(
+                    "Send the choices{which}, one per line (3–6). One of them must be the answer: <b>{}</b>",
+                    esc(answer)
+                ),
+                vec![cancel_row()],
+            )
+        }
+        Step::Parts if w.set && w.has_media() => reply(
             format!(
-                "Send the choices, one per line (3–6). One of them must be the answer: <b>{}</b>",
-                esc(&w.draft.answer)
+                "Send the {} answers, one per line, in the order you sent the files. To ask something else of one part, write <code>question :: answer</code>; for more points, <code>answer ; 2</code>.",
+                w.set_media.len()
             ),
+            vec![cancel_row()],
+        ),
+        Step::Parts if w.set => reply(
+            "Send the questions of the set, one per line: <code>question :: answer</code>, or <code>question :: answer ; points</code>.",
             vec![cancel_row()],
         ),
         Step::Parts => reply(
@@ -126,12 +195,13 @@ pub fn prompt_for(w: &Wizard, themes: &[String]) -> Reply {
             vec![cancel_row()],
         ),
         Step::Media => {
-            let what = if w.draft.kind == Kind::Audio {
-                "an audio file"
-            } else {
-                "the picture(s)"
+            let what = match (w.draft.kind == Kind::Audio, w.set) {
+                (true, false) => "an audio file",
+                (false, false) => "the picture(s)",
+                (true, true) => "the audio files, one per part, in order",
+                (false, true) => "the pictures, one per part, in order",
             };
-            let got = w.draft.media.len();
+            let got = w.draft.media.len() + w.set_media.len();
             reply(
                 format!(
                     "Send {what}. {}",
@@ -225,18 +295,15 @@ fn review(w: &Wizard) -> Reply {
         esc(&c.language),
         esc(&c.prompt)
     );
-    if c.kind == Kind::MultipleChoice {
-        for (i, ch) in c.choices.iter().enumerate() {
-            h.push_str(&format!("{}) {}\n", (b'A' + i as u8) as char, esc(ch)));
-        }
-    }
+    h.push_str(&question_lines(c));
     if c.kind == Kind::MultiPart {
         h.push_str(&format!("Parts:\n{}\n", esc(&format_parts(&c.parts))));
     } else {
-        h.push_str(&format!("Answer: {}\n", esc(&c.answer)));
+        h.push_str(&format!("Answer: {}\n", answer_line(c)));
     }
-    if !c.media.is_empty() {
-        h.push_str(&format!("Media: {}\n", c.media.len()));
+    let media = c.all_media().count();
+    if media > 0 {
+        h.push_str(&format!("Media: {media}\n"));
     }
     for (label, v) in [
         ("Also accepted", c.accepted_answers.join(", ")),
@@ -253,6 +320,14 @@ fn review(w: &Wizard) -> Reply {
     let mut fix = vec![b("Question", "edit:prompt")];
     match c.kind {
         Kind::MultiPart => fix.push(b("Parts", "edit:parts")),
+        _ if w.set => {
+            fix.push(b("Parts", "edit:parts"));
+            fix.push(if w.has_media() {
+                b("Files", "edit:media")
+            } else {
+                b("Choices", "edit:choices")
+            });
+        }
         Kind::MultipleChoice => {
             fix.push(b("Answer", "edit:answer"));
             fix.push(b("Choices", "edit:choices"));
@@ -284,13 +359,22 @@ fn lines(s: &str) -> Vec<String> {
 
 /// The step after `cur` in the normal flow.
 fn next(w: &Wizard, cur: Step) -> Step {
+    // A set's files and answers go together, and its choices come part by part.
+    if w.set && cur == Step::Media {
+        return Step::Parts;
+    }
+    if matches!(cur, Step::Parts | Step::Choices) && w.part_without_choices().is_some() {
+        return Step::Choices;
+    }
     if w.back_to_review && cur != Step::Kind {
         return Step::Review;
     }
     match cur {
         Step::Kind => Step::Prompt,
         Step::Prompt => {
-            if w.draft.kind == Kind::MultiPart {
+            if w.set && w.has_media() {
+                Step::Media
+            } else if w.set || w.draft.kind == Kind::MultiPart {
                 Step::Parts
             } else {
                 Step::Answer
@@ -349,6 +433,15 @@ pub fn step(mut w: Wizard, input: Input, themes: &[String]) -> (Wizard, Reply, A
             }
             Err(_) => again(w, "Pick one of the buttons.", themes),
         },
+        (Step::Kind, Input::Button(d)) if d.starts_with("set:") => match d[4..].parse::<Kind>() {
+            Ok(k) if k.can_have_parts() && k != Kind::MultiPart => {
+                w.draft.kind = k;
+                w.set = true;
+                let n = next(&w, cur);
+                go_to(w, n, themes)
+            }
+            _ => again(w, "Pick one of the buttons.", themes),
+        },
         (Step::Prompt, Input::Text(t)) if !t.trim().is_empty() => {
             w.draft.prompt = t.trim().to_string();
             let n = next(&w, cur);
@@ -364,18 +457,30 @@ pub fn step(mut w: Wizard, input: Input, themes: &[String]) -> (Wizard, Reply, A
             if !(3..=6).contains(&ch.len()) {
                 return again(w, "That needs 3–6 lines.", themes);
             }
-            w.draft.choices = ch;
+            match w.part_without_choices() {
+                Some(i) => w.draft.parts[i].choices = ch,
+                None => w.draft.choices = ch,
+            }
             let n = next(&w, cur);
             go_to(w, n, themes)
         }
         (Step::Parts, Input::Text(t)) => {
             let parts = parse_parts(&t);
             if parts.len() < 2 {
-                return again(w, "A multi-part question needs at least two parts.", themes);
+                return again(w, "That needs at least two parts, one per line.", themes);
             }
-            w.draft.parts = parts;
-            w.draft.answer.clear();
-            w.draft = w.draft.clone().normalized();
+            if let Some(i) = parts.iter().position(|p| p.answer.is_empty()) {
+                return again(w, &format!("Line {} has no answer.", i + 1), themes);
+            }
+            if w.set && w.has_media() && parts.len() != w.set_media.len() {
+                let note = format!(
+                    "That's {} answers for {} files; send one line per file.",
+                    parts.len(),
+                    w.set_media.len()
+                );
+                return again(w, &note, themes);
+            }
+            w.set_parts(parts);
             let n = next(&w, cur);
             go_to(w, n, themes)
         }
@@ -392,11 +497,16 @@ pub fn step(mut w: Wizard, input: Input, themes: &[String]) -> (Wizard, Reply, A
                     themes,
                 );
             }
-            if want == MediaKind::Audio {
+            if want == MediaKind::Audio && !w.set {
                 w.draft.media.clear();
             }
-            if !w.draft.media.iter().any(|m| m.media_id == media_id) {
-                w.draft.media.push(MediaRef {
+            let files = if w.set {
+                &mut w.set_media
+            } else {
+                &mut w.draft.media
+            };
+            if !files.iter().any(|m| m.media_id == media_id) {
+                files.push(MediaRef {
                     media_id,
                     kind,
                     start_s: None,
@@ -406,7 +516,10 @@ pub fn step(mut w: Wizard, input: Input, themes: &[String]) -> (Wizard, Reply, A
             go_to(w, Step::Media, themes)
         }
         (Step::Media, Input::Button(d)) if d == "media_done" => {
-            if w.draft.media.is_empty() {
+            if w.set && w.set_media.len() < 2 {
+                return again(w, "A set needs at least two files.", themes);
+            }
+            if !w.set && w.draft.media.is_empty() {
                 return again(w, "Send at least one file first.", themes);
             }
             let n = next(&w, cur);
@@ -513,12 +626,20 @@ pub fn step(mut w: Wizard, input: Input, themes: &[String]) -> (Wizard, Reply, A
                 "answer" => Step::Answer,
                 "choices" => Step::Choices,
                 "parts" => Step::Parts,
+                "media" if w.set => Step::Media,
                 "difficulty" => Step::Difficulty,
                 "theme" => Step::Theme,
                 "language" => Step::Language,
                 "extras" => return go_to(w, Step::Extras, themes),
                 _ => return again(w, "Pick one of the buttons.", themes),
             };
+            // These two start over, so files and choices can be put in order.
+            if w.set && s == Step::Media {
+                w.set_media.clear();
+            }
+            if w.set && s == Step::Choices {
+                w.draft.parts.iter_mut().for_each(|p| p.choices.clear());
+            }
             w.back_to_review = true;
             w.step = s;
             let r = prompt_for(&w, themes);
@@ -729,6 +850,103 @@ mod tests {
         );
         assert_eq!(w.draft.media.len(), 1, "one clip only; the newest wins");
         assert_eq!(w.draft.media[0].media_id, 2);
+    }
+
+    fn file(media_id: i64, kind: MediaKind) -> Input {
+        Input::Media { media_id, kind }
+    }
+
+    fn part_media(w: &Wizard) -> Vec<i64> {
+        w.draft.all_media().map(|(_, m)| m.media_id).collect()
+    }
+
+    #[test]
+    fn image_and_audio_sets() {
+        for (kind, mk) in [("image", MediaKind::Image), ("audio", MediaKind::Audio)] {
+            let (w, _) = start("fi", "music");
+            let (w, r, _) = run(
+                w,
+                vec![
+                    btn(&format!("set:{kind}")),
+                    t("Name these composers"),
+                    file(1, mk),
+                    btn("media_done"),
+                ],
+            );
+            assert!(r.html.contains("at least two files"));
+            let (w, r, _) = run(w, vec![file(2, mk), file(3, mk), btn("media_done")]);
+            assert_eq!(w.step, Step::Parts);
+            assert!(r.html.contains("the 3 answers"));
+            let (w, r, _) = run(w, vec![t("Sibelius\nMerikanto")]);
+            assert!(r.html.contains("2 answers for 3 files"));
+            let (w, r, _) = run(w, vec![t("Sibelius\nBorn in Oulu? ::\nSaariaho")]);
+            assert!(r.html.contains("Line 2 has no answer"));
+            let (w, _, _) = run(w, vec![t("Sibelius\nMerikanto\nAnd her? :: Saariaho ; 2")]);
+            assert_eq!(w.step, Step::Difficulty);
+            assert_eq!(part_media(&w), vec![1, 2, 3]);
+            assert_eq!(w.draft.points, 4);
+            let (w, r, _) = run(w, vec![btn("diff:3"), btn("theme:1"), btn("review")]);
+            assert!(r.html.contains("c) Saariaho (2p)") && r.html.contains("Media: 3"));
+            assert!(crate::domain::rules::check(&w.draft).ok());
+
+            // fixing an answer keeps the files; new files mean new answers
+            let (w, _, _) = run(w, vec![btn("edit:parts"), t("Jean Sibelius\nB\nC")]);
+            assert_eq!((w.step, part_media(&w)), (Step::Review, vec![1, 2, 3]));
+            let (w, _, _) = run(
+                w,
+                vec![
+                    btn("edit:media"),
+                    file(3, mk),
+                    file(1, mk),
+                    btn("media_done"),
+                    t("C\nA"),
+                ],
+            );
+            assert_eq!((w.step, part_media(&w)), (Step::Review, vec![3, 1]));
+        }
+    }
+
+    #[test]
+    fn multiple_choice_set_asks_choices_part_by_part() {
+        let (w, _) = start("fi", "geography");
+        let (w, r, _) = run(
+            w,
+            vec![
+                btn("set:multiple_choice"),
+                t("Capitals"),
+                t("Norway? :: Oslo\nLatvia? :: Riga"),
+            ],
+        );
+        assert_eq!(w.step, Step::Choices);
+        assert!(r.html.contains("part 1 of 2") && r.html.contains("Oslo"));
+        let (w, r, _) = run(w, vec![t("Oslo\nBergen\nMoss")]);
+        assert!(r.html.contains("part 2 of 2") && r.html.contains("Riga"));
+        let (w, _, _) = run(
+            w,
+            vec![
+                t("Riga\nTallinn\nVilnius"),
+                btn("diff:2"),
+                btn("theme:0"),
+                btn("review"),
+            ],
+        );
+        assert!(crate::domain::rules::check(&w.draft).ok());
+        // a reworded question keeps its choices, a new answer needs new ones
+        let (w, r, _) = run(
+            w,
+            vec![btn("edit:parts"), t("Norge? :: Oslo\nEstonia? :: Tartu")],
+        );
+        assert!(r.html.contains("part 2 of 2"));
+        let (w, _, _) = run(w, vec![t("Tartu\nNarva\nValga")]);
+        assert_eq!(w.step, Step::Review);
+        let (w, r, _) = run(w, vec![btn("edit:choices")]);
+        assert_eq!(w.step, Step::Choices);
+        assert!(r.html.contains("part 1 of 2"));
+
+        let (w, _) = start("fi", "geography");
+        let (w, r, _) = run(w, vec![btn("set:tiebreaker")]);
+        assert_eq!(w.step, Step::Kind);
+        assert!(r.html.contains("Pick one"));
     }
 
     #[test]
