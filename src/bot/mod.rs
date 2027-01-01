@@ -82,13 +82,14 @@ async fn gate(
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<Member, Sends>> {
     let m = member(app, from, now).await?;
-    if members::ensure_in_group(app, &m, now).await? {
-        Ok(Ok(m))
-    } else {
-        Ok(Err(vec![text(
+    match members::ensure_in_group(app, &m, now).await {
+        Ok(true) => Ok(Ok(m)),
+        Ok(false) => Ok(Err(vec![text(
             from.id,
             "This bot belongs to one Telegram group, and you're not in it.",
-        )]))
+        )])),
+        Err(AppError::Unavailable(why)) => Ok(Err(vec![text(from.id, esc(&why))])),
+        Err(e) => Err(e),
     }
 }
 
@@ -531,10 +532,11 @@ pub async fn on_callback(
     data: &str,
     now: DateTime<Utc>,
 ) -> Result<CallbackReply> {
-    let m = match gate(app, from, now).await? {
-        Ok(m) => m,
-        Err(_) => return Ok(toast("Only members of the quiz group can do that.")),
-    };
+    let m = member(app, from, now).await?;
+    match members::require_in_group(app, &m, now).await {
+        Err(AppError::Forbidden(why) | AppError::Unavailable(why)) => return Ok(toast(why)),
+        r => r?,
+    }
     let parts: Vec<&str> = data.split(':').collect();
     let res = match parts.as_slice() {
         ["v", qid, round, v] => {

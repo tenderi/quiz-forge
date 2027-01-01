@@ -370,10 +370,61 @@ async fn login_links_and_sessions() {
 }
 
 #[tokio::test]
-async fn membership_is_cached_and_survives_telegram_errors() {
+async fn a_failed_check_falls_back_on_a_recent_answer_only() {
+    let mut h = h().await;
+    let down = || Some(TgError::Permanent("chat not found".into()));
+    let ask = |h: &H, id: i64| {
+        let (app, now) = (h.app.clone(), h.now);
+        async move {
+            let m = members::get(&app, id).await.unwrap();
+            members::ensure_in_group(&app, &m, now).await
+        }
+    };
+    let asked = |h: &H| h.tg.membership_asked.lock().unwrap().len();
+
+    // Someone new while Telegram isn't answering: nobody knows, so not yet.
+    *h.tg.membership_error.lock().unwrap() = down();
+    let new = members::upsert_telegram(&h.app, 5, "New", None, h.now)
+        .await
+        .unwrap();
+    assert!(!new.in_group);
+    let e = ask(&h, new.id).await.unwrap_err();
+    assert!(matches!(e, AppError::Unavailable(_)), "{e}");
+    let e = members::require_in_group(&h.app, &new, h.now)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("Try again"), "{e}");
+    // Telegram isn't asked again at once, but is a minute later.
+    let before = asked(&h);
+    assert!(ask(&h, new.id).await.is_err());
+    assert_eq!(asked(&h), before);
+    h.tick(Duration::seconds(61));
+    *h.tg.membership_error.lock().unwrap() = None;
+    assert!(ask(&h, new.id).await.unwrap());
+    assert_eq!(asked(&h), before + 1);
+
+    // A confirmed member carries on through an outage, for a day.
+    *h.tg.membership_error.lock().unwrap() = down();
+    h.tick(Duration::hours(23));
+    assert!(ask(&h, new.id).await.unwrap());
+    h.tick(Duration::hours(1));
+    assert!(ask(&h, new.id).await.is_err());
+
+    // Someone who had left isn't let back in by an error.
+    *h.tg.membership_error.lock().unwrap() = None;
+    h.tg.non_members.lock().unwrap().push(5);
+    h.tick(Duration::minutes(2));
+    assert!(!ask(&h, new.id).await.unwrap());
+    *h.tg.membership_error.lock().unwrap() = down();
+    h.tick(Duration::minutes(11));
+    assert!(ask(&h, new.id).await.is_err());
+}
+
+#[tokio::test]
+async fn membership_is_cached_for_ten_minutes() {
     let mut h = h().await;
     let a = h.member(1, "Aino").await;
-    assert!(members::ensure_in_group(&h.app, &a, h.now).await.unwrap());
+    assert!(a.in_group);
     h.tg.non_members.lock().unwrap().push(1);
     let cached = members::get(&h.app, a.id).await.unwrap();
     assert!(

@@ -43,10 +43,15 @@ impl H {
         self.now
     }
 
+    /// Someone the bot has met, and whose membership Telegram has answered for.
     pub async fn member(&self, tg_id: i64, name: &str) -> Member {
-        members::upsert_telegram(&self.app, tg_id, name, None, self.now)
+        let m = members::upsert_telegram(&self.app, tg_id, name, None, self.now)
             .await
-            .unwrap()
+            .unwrap();
+        members::ensure_in_group(&self.app, &m, self.now)
+            .await
+            .unwrap();
+        members::get(&self.app, m.id).await.unwrap()
     }
 
     pub async fn deliver(&self) -> usize {

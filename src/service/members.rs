@@ -6,7 +6,13 @@ use crate::db::{parse_ts, ts};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqliteConnection;
 
+/// How long an answer from Telegram is used without asking again.
 pub const MEMBERSHIP_CACHE: Duration = Duration::minutes(10);
+/// How long a confirmed membership stands while Telegram can't be asked.
+pub const MEMBERSHIP_GRACE: Duration = Duration::hours(24);
+/// How long to wait after a failed check before asking about that member again.
+pub const MEMBERSHIP_RETRY: Duration = Duration::minutes(1);
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Member {
@@ -15,8 +21,12 @@ pub struct Member {
     pub display_name: String,
     pub username: Option<String>,
     pub kind: String,
+    /// What Telegram last said; false until it has said anything.
     pub in_group: bool,
+    /// When it said so.
     pub checked_at: Option<String>,
+    /// The last time it didn't answer, if that's newer than `checked_at`.
+    pub check_failed_at: Option<String>,
 }
 
 impl Member {
@@ -27,10 +37,12 @@ impl Member {
 
 macro_rules! member_cols {
     () => {
-        "id, telegram_id, display_name, username, kind, in_group, checked_at"
+        "id, telegram_id, display_name, username, kind, in_group, checked_at, check_failed_at"
     };
 }
 
+/// The member behind a Telegram account. Someone new is not in the group until
+/// Telegram says so ([`ensure_in_group`]).
 pub async fn upsert_telegram(
     app: &App,
     telegram_id: i64,
@@ -45,7 +57,7 @@ pub async fn upsert_telegram(
         name
     };
     sqlx::query(
-        "INSERT INTO member (telegram_id, display_name, username, created_at) VALUES (?, ?, ?, ?)
+        "INSERT INTO member (telegram_id, display_name, username, in_group, created_at) VALUES (?, ?, ?, 0, ?)
          ON CONFLICT (telegram_id) DO UPDATE SET display_name = excluded.display_name, username = excluded.username",
     )
     .bind(telegram_id)
@@ -117,7 +129,8 @@ pub async fn agent(app: &App, now: DateTime<Utc>) -> Result<Member> {
 }
 
 /// Whether the member is (still) in the group. Asks Telegram at most every ten
-/// minutes; if Telegram can't be reached, the last known answer stands.
+/// minutes. When it doesn't answer, a membership confirmed within the last day
+/// stands; otherwise nobody can tell, and that's an error, not a yes.
 pub async fn ensure_in_group(app: &App, member: &Member, now: DateTime<Utc>) -> Result<bool> {
     if member.is_agent() {
         return Ok(true);
@@ -125,28 +138,40 @@ pub async fn ensure_in_group(app: &App, member: &Member, now: DateTime<Utc>) -> 
     let Some(tg_id) = member.telegram_id else {
         return Ok(false);
     };
-    let fresh = member
-        .checked_at
-        .as_deref()
-        .is_some_and(|c| now - parse_ts(c) < MEMBERSHIP_CACHE);
-    if fresh {
+    let within = |at: &Option<String>, limit: Duration| {
+        at.as_deref().is_some_and(|at| now - parse_ts(at) < limit)
+    };
+    if within(&member.checked_at, MEMBERSHIP_CACHE) {
         return Ok(member.in_group);
     }
-    match app.tg.is_member(app.cfg.group_chat_id, tg_id).await {
-        Ok(in_group) => {
-            sqlx::query("UPDATE member SET in_group = ?, checked_at = ? WHERE id = ?")
-                .bind(in_group)
-                .bind(ts(now))
-                .bind(member.id)
-                .execute(&app.db)
-                .await?;
-            Ok(in_group)
-        }
-        Err(e) => {
-            tracing::warn!("membership check for member {} failed: {e}", member.id);
-            Ok(member.in_group)
-        }
+    if !within(&member.check_failed_at, MEMBERSHIP_RETRY) {
+        let question = app.tg.is_member(app.cfg.group_chat_id, tg_id);
+        let why = match tokio::time::timeout(ANSWER_TIMEOUT, question).await {
+            Ok(Ok(in_group)) => {
+                sqlx::query("UPDATE member SET in_group = ?, checked_at = ?, check_failed_at = NULL WHERE id = ?")
+                    .bind(in_group)
+                    .bind(ts(now))
+                    .bind(member.id)
+                    .execute(&app.db)
+                    .await?;
+                return Ok(in_group);
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "no answer in time".into(),
+        };
+        tracing::warn!("membership check for member {} failed: {why}", member.id);
+        sqlx::query("UPDATE member SET check_failed_at = ? WHERE id = ?")
+            .bind(ts(now))
+            .bind(member.id)
+            .execute(&app.db)
+            .await?;
     }
+    if member.in_group && within(&member.checked_at, MEMBERSHIP_GRACE) {
+        return Ok(true);
+    }
+    Err(AppError::Unavailable(
+        "Telegram isn't answering, so I can't check that you're in the quiz group. Try again in a minute.".into(),
+    ))
 }
 
 /// Fails unless the member is in the group.

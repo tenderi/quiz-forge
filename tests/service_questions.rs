@@ -369,8 +369,8 @@ async fn each_member_has_a_media_quota() {
 #[tokio::test]
 async fn only_members_can_store_files() {
     let h = h().await;
-    let x = h.member(9, "Outsider").await;
     h.tg.non_members.lock().unwrap().push(9);
+    let x = h.member(9, "Outsider").await;
     let e = media::store(&h.app, PNG, x.id, h.now).await.unwrap_err();
     assert!(matches!(e, AppError::Forbidden(_)), "{e}");
     assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
@@ -681,12 +681,13 @@ async fn proposal_breaking_rules_is_refused_at_edit_time() {
 
 #[tokio::test]
 async fn orphaned_question_can_be_decided_by_others() {
-    let h = h().await;
+    let mut h = h().await;
     let a = h.member(1, "A").await;
     let b = h.member(2, "B").await;
     let c = h.member(3, "C").await;
     let qid = h.accepted(&a, &b, text("Pisin joki?", "Niili")).await;
     h.tg.non_members.lock().unwrap().push(1);
+    h.tick(Duration::minutes(11));
     let gone = members::ensure_in_group(&h.app, &a, h.now).await.unwrap();
     assert!(!gone);
     let mut x = text("Pisin joki?", "Niili");
