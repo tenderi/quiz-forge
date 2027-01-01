@@ -1,14 +1,26 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Maximum automation: every update (majors included) merges itself once CI passes, and a merge to main deploys. Lock file maintenance keeps transitive crates current too.",
-  "extends": ["config:recommended"],
+  "description": "Dependency updates as PRs. Minor and patch updates merge themselves once CI passes, and a merge to main deploys. The rules: a week's release age (none for security fixes), majors wait for a person, actions pinned by commit SHA.",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
   "timezone": "Europe/Helsinki",
+  "minimumReleaseAge": "7 days",
+  "vulnerabilityAlerts": { "enabled": true, "minimumReleaseAge": null },
   "automerge": true,
   "automergeType": "pr",
   "platformAutomerge": false,
-  "major": { "automerge": true },
-  "lockFileMaintenance": { "enabled": true, "automerge": true, "schedule": ["before 6am on monday"] },
+  "major": { "automerge": false },
+  "lockFileMaintenance": {
+    "description": "Off: a refresh takes the newest version of every indirect crate, minutes old or not (cargo update knows nothing of a release age). Indirect crates move when one that needs them does, or for a security fix.",
+    "enabled": false
+  },
   "prHourlyLimit": 0,
   "prConcurrentLimit": 0,
-  "rebaseWhen": "behind-base-branch"
+  "rebaseWhen": "behind-base-branch",
+  "packageRules": [
+    {
+      "description": "A digest update carries no date, so the age check on its PR would stay pending for ever (renovatebot/renovate#45236). Optional there only.",
+      "matchUpdateTypes": ["digest", "pinDigest"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    }
+  ]
 }
