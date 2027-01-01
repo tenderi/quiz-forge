@@ -8,7 +8,15 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+/// Brings the database up to date. A database that a newer version has already
+/// migrated is fine too, so going back one version works. That holds as long as
+/// migrations only add things, which is the rule here.
+async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::migrate::MigrateError> {
+    sqlx::migrate!("./migrations")
+        .set_ignore_missing(true)
+        .run(pool)
+        .await
+}
 
 /// One connection: every write is serialized, which is all a single group's
 /// bank needs, and it keeps read-modify-write transactions free of
@@ -25,7 +33,7 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
         .max_connections(1)
         .connect_with(opts)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    migrate(&pool).await?;
     Ok(pool)
 }
 
@@ -51,7 +59,7 @@ pub async fn memory() -> anyhow::Result<SqlitePool> {
         .max_lifetime(None)
         .connect_with(opts)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    migrate(&pool).await?;
     Ok(pool)
 }
 
@@ -105,6 +113,13 @@ mod tests {
         backup(&pool, &dest).await.unwrap();
         assert!(dest.exists());
         assert!(backup(&pool, &dest).await.is_err(), "refuses to overwrite");
+        // as if a newer version had been here
+        sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (9999, 'later', 1, x'00', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        open(&dir.path().join("q.db")).await.unwrap();
         let mem = memory().await.unwrap();
         let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(&mem)
