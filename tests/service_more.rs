@@ -337,8 +337,8 @@ async fn login_links_and_sessions() {
     h.tick(Duration::minutes(11));
     assert!(auth::redeem(&h.app, &t2, h.now).await.is_err());
 
-    // daily membership re-check ends the session of someone who left
-    h.tick(Duration::hours(25));
+    // the next membership check ends the session of someone who left
+    h.tick(Duration::minutes(10));
     h.tg.non_members.lock().unwrap().push(1);
     assert!(
         auth::session(&h.app, &s.raw_id, h.now)

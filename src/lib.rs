@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod domain;
 pub mod scheduler;
+pub mod server;
 pub mod service;
 pub mod unused_media;
 pub mod web;

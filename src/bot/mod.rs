@@ -352,6 +352,9 @@ async fn command(
             }
         }
         ("stats", _) => {
+            if let Err(r) = gate(app, from, now).await? {
+                return Ok(r);
+            }
             let s = questions::stats(app).await?;
             let status = s
                 .by_status
@@ -573,17 +576,18 @@ pub async fn on_callback(
                 Err(e) => toast(e.to_string()),
             }
         }
-        ["w", ..] => {
-            let rest = data[2..].to_string();
+        _ => {
+            let Some(pressed) = data.strip_prefix("w:") else {
+                return Ok(toast("Unknown button."));
+            };
             if load_wizard(app, m.id).await?.is_none() {
                 return Ok(toast("That form has expired. Send /add to start again."));
             }
             CallbackReply {
                 toast: String::new(),
-                sends: wizard_input(app, &m, Input::Button(rest), now).await?,
+                sends: wizard_input(app, &m, Input::Button(pressed.into()), now).await?,
             }
         }
-        _ => toast("Unknown button."),
     };
     Ok(res)
 }

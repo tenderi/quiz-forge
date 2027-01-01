@@ -11,7 +11,7 @@ use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{
     BotCommand, ChatId, FileId, FileMeta, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
-    LinkPreviewOptions, MessageId, ParseMode, UserId,
+    LinkPreviewOptions, Me, MessageId, ParseMode, UserId,
 };
 use teloxide::{ApiError, RequestError};
 
@@ -143,9 +143,23 @@ impl Telegram for TeloxideTelegram {
 #[derive(Clone)]
 struct BotName(String);
 
-/// Runs the bot until the process stops.
+/// Asks who the bot is, until Telegram answers. Only a refused token is final.
+async fn who_am_i(bot: &Bot) -> Result<Me, RequestError> {
+    loop {
+        match bot.get_me().await {
+            Err(e) if !matches!(e, RequestError::Api(ApiError::InvalidToken)) => {
+                tracing::warn!("starting the bot failed, trying again in 10 s: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// Runs the bot. This only returns (or panics) when the bot can't go on, and
+/// then the process should end too: see [`crate::server::run`].
 pub async fn run(app: App, bot: Bot) -> anyhow::Result<()> {
-    let me = bot.get_me().await?;
+    let me = who_am_i(&bot).await?;
     let name = BotName(me.user.username.clone().unwrap_or_default());
     tracing::info!("bot @{} started", name.0);
     let commands = super::COMMANDS

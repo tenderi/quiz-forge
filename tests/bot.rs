@@ -251,7 +251,9 @@ async fn votes_proposals_and_private_commands() {
         press(&h, &b, "v:1:1:maybe").await.toast,
         "That button is broken."
     );
-    assert_eq!(press(&h, &b, "zzz").await.toast, "Unknown button.");
+    for odd in ["zzz", "", "w", "v", "p", "wä", "v:", "p:1", "w;x"] {
+        assert_eq!(press(&h, &b, odd).await.toast, "Unknown button.", "{odd}");
+    }
     let c = user(3, "Cy");
     assert_eq!(
         press(&h, &c, &format!("v:{qid}:1:n")).await.toast,
@@ -324,10 +326,11 @@ async fn outsiders_are_turned_away() {
     h.tg.non_members.lock().unwrap().push(9);
     let x = user(9, "Stranger");
     for cmd in [
-        "/add", "/mine", "/inbox", "/web", "/random", "/start", "hello",
+        "/add", "/mine", "/inbox", "/web", "/random", "/stats", "/start", "hello",
     ] {
         let r = say(&h, Chat::Private, &x, cmd).await;
         assert!(last_text(&r).contains("not in it"), "{cmd}");
+        assert_eq!(r.len(), 1);
     }
     assert!(
         press(&h, &x, "v:1:1:y")
