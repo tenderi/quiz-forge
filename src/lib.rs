@@ -8,4 +8,5 @@ pub mod db;
 pub mod domain;
 pub mod scheduler;
 pub mod service;
+pub mod unused_media;
 pub mod web;

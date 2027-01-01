@@ -1,16 +1,17 @@
 //! teloxide glue: the real [`Telegram`] implementation and the update loop.
 //! Kept thin; the logic lives in `bot/mod.rs`.
 
-use super::{Chat, From, on_callback, on_media, on_text};
+use super::{Chat, From, Offer, on_callback, on_media, on_text};
 use crate::domain::model::MediaKind;
 use crate::service::telegram::Attachment;
 use crate::service::{App, Button, OutMessage, Telegram, TgError, media};
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{
-    BotCommand, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions,
-    MessageId, ParseMode, UserId,
+    BotCommand, ChatId, FileId, FileMeta, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
+    LinkPreviewOptions, MessageId, ParseMode, UserId,
 };
 use teloxide::{ApiError, RequestError};
 
@@ -183,27 +184,29 @@ async fn send_all(app: &App, sends: super::Sends) {
     }
 }
 
-/// Downloads a photo, audio file or voice note and stores it.
-async fn fetch_media(
-    app: &App,
-    bot: &Bot,
-    msg: &Message,
-    uploader: i64,
-) -> anyhow::Result<Option<(i64, MediaKind)>> {
-    let file_id = if let Some(p) = msg.photo().and_then(|ps| ps.last()) {
-        p.file.id.clone()
+/// The photo, audio file or voice note in a message.
+fn offered(msg: &Message) -> Option<(&FileMeta, MediaKind)> {
+    if let Some(p) = msg.photo().and_then(|ps| ps.last()) {
+        Some((&p.file, MediaKind::Image))
     } else if let Some(a) = msg.audio() {
-        a.file.id.clone()
-    } else if let Some(v) = msg.voice() {
-        v.file.id.clone()
+        Some((&a.file, MediaKind::Audio))
     } else {
-        return Ok(None);
-    };
+        msg.voice().map(|v| (&v.file, MediaKind::Audio))
+    }
+}
+
+/// Downloads a file, giving up once it's over `max` bytes.
+async fn download(bot: &Bot, file_id: FileId, max: u64) -> anyhow::Result<Vec<u8>> {
     let file = bot.get_file(file_id).await?;
+    let mut chunks = bot.download_file_stream(&file.path);
     let mut buf: Vec<u8> = Vec::new();
-    bot.download_file(&file.path, &mut buf).await?;
-    let m = media::store(app, &buf, uploader, app.now()).await?;
-    Ok(Some((m.id, m.media_kind())))
+    while let Some(chunk) = chunks.try_next().await? {
+        if (buf.len() + chunk.len()) as u64 > max {
+            anyhow::bail!("it's larger than {} MB", max / 1024 / 1024);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 async fn handle_message(bot: Bot, msg: Message, app: App, name: BotName) -> ResponseResult<()> {
@@ -226,31 +229,18 @@ async fn handle_message(bot: Bot, msg: Message, app: App, name: BotName) -> Resp
         on_text(&app, chat, msg.chat.id.0, &from, t, &name.0, now)
             .await
             .map_err(anyhow::Error::from)
-    } else if chat == Chat::Private {
-        match crate::service::members::upsert_telegram(
-            &app,
-            from.id,
-            &from.name,
-            from.username.as_deref(),
-            now,
-        )
-        .await
-        {
-            Ok(m) => match fetch_media(&app, &bot, &msg, m.id).await {
-                Ok(Some((id, kind))) => on_media(&app, &from, id, kind, now)
-                    .await
-                    .map_err(anyhow::Error::from),
-                Ok(None) => Ok(vec![]),
-                Err(e) => Ok(vec![(
-                    from.id,
-                    OutMessage::text(format!(
-                        "Couldn't take that file: {}",
-                        crate::service::esc(&e.to_string())
-                    )),
-                )]),
-            },
-            Err(e) => Err(e.into()),
-        }
+    } else if chat == Chat::Private
+        && let Some((file, kind)) = offered(&msg)
+    {
+        let offer = Offer {
+            kind,
+            // teloxide's stand-in for a size Telegram left out
+            bytes: (file.size != u32::MAX).then_some(u64::from(file.size)),
+        };
+        let fetch = download(&bot, file.id.clone(), media::max_bytes(&app, kind));
+        on_media(&app, &from, offer, fetch, now)
+            .await
+            .map_err(anyhow::Error::from)
     } else {
         Ok(vec![])
     };

@@ -1,5 +1,6 @@
 //! SQLite pool, migrations and timestamp helpers.
 
+use anyhow::Context;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -26,6 +27,19 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
         .await?;
     MIGRATOR.run(&pool).await?;
     Ok(pool)
+}
+
+/// For commands that only look: no migrations, and SQLite refuses every write.
+pub async fn open_read_only(path: &Path) -> anyhow::Result<SqlitePool> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(10));
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 /// A fresh, migrated in-memory database (tests and tooling).

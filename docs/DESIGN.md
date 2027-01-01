@@ -468,7 +468,7 @@ a database pool and the domain layer:
 | `bot` | `teloxide` (rustls) | Wizard UI, vote cards and commands; calls the service layer directly. The conversation logic is pure functions with tests |
 | `scheduler` | tokio interval | `expire_votes(now)`, outbox delivery, agent runs on `AGENT_SCHEDULE` |
 | `agent` | `reqwest` → Anthropic Messages API, behind a `ReviewProvider` trait | Off by default (§7) |
-| Media | Files named by `sha256` under `DATA_DIR/media` | Served **only** through authenticated routes, never as static files |
+| Media | Files named by `sha256` under `DATA_DIR/media` | Served **only** through authenticated routes, never as static files. Taken only from members, up to a size per file and a quota per member; the bot checks both before it downloads anything. Nothing deletes a stored file: `quiz-forge unused-media` lists the ones nothing refers to |
 
 Telegram access (sending, `getChatMember`) sits behind traits, so tests run with
 fakes, and so does the AI provider.
@@ -498,7 +498,7 @@ Where it goes from there is up to the deployer.
 **Configuration** (env, or a `.env` next to the binary): `TELEGRAM_BOT_TOKEN`,
 `TELEGRAM_GROUP_ID`, `PUBLIC_BASE_URL`, `LISTEN`, `DATA_DIR`, `DEFAULT_LANGUAGE`,
 `VOTE_WINDOW_HOURS`, `VOTE_MIN_APPROVALS`, `MEDIA_MAX_IMAGE_MB`,
-`MEDIA_MAX_AUDIO_MB`, `AGENT_*`. There are no generated secrets: session ids and
+`MEDIA_MAX_AUDIO_MB`, `MEDIA_QUOTA_MB`, `AGENT_*`. There are no generated secrets: session ids and
 login tokens are random values stored hashed in the database.
 
 ## 12. Data model (tables)
@@ -559,7 +559,7 @@ audit(id, at, actor_id, action, subject, data jsonb)
 
 ```
 src/
-  main.rs           CLI: serve | migrate | backup
+  main.rs           CLI: serve | migrate | backup | unused-media
   config.rs
   domain/           text rules dedupe voting proposals typo_guard quizfill template  (pure)
   db/               pool, row types, queries

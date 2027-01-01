@@ -72,6 +72,22 @@ cron and ship the directory off the machine with whatever you use (rclone,
 rsync, restic). To restore: stop the service, put a backup `.db` in place as
 `DATA_DIR/quiz.db`, copy `media/` back, start.
 
+### Disk use
+
+Each member can store up to `MEDIA_QUOTA_MB` of pictures and audio (500 by
+default). Nothing is ever deleted, so files from abandoned forms stay. To see
+them:
+
+```bash
+./quiz-forge unused-media
+```
+
+lists the files that no question (past versions included), proposal or
+unfinished `/add` form refers to, with who sent them and whether that person
+was in the group when last checked. It opens the database read-only and changes
+nothing, and it's safe while the service runs. A file someone has just picked in
+an open web form can show up too, so leave recent ones alone.
+
 ## 7. The AI review pass (optional)
 
 Set `AGENT_ENABLED=true` and `ANTHROPIC_API_KEY`. Every `AGENT_INTERVAL_HOURS`
