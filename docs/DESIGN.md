@@ -62,8 +62,8 @@ Per the brief, every member counts as an admin: there's no moderator tier. The
 author is the only one with special rights, and only over their own question.
 
 Membership is checked against Telegram with `getChatMember` on the configured group:
-on every bot interaction (cached for 10 min), and again when the web session is
-created and refreshed. Leaving the group removes access, but authorship and history
+on every bot interaction and every web request (cached for 10 min). Leaving the group
+ends bot access and every web session within that time, but authorship and history
 stay. Someone new counts as outside until Telegram has confirmed them. When
 Telegram doesn't answer, a membership it confirmed within the last 24 hours stands;
 everyone else is asked to try again in a minute.
@@ -472,6 +472,10 @@ a database pool and the domain layer:
 | `agent` | `reqwest` → Anthropic Messages API, behind a `ReviewProvider` trait | Off by default (§7) |
 | Media | Files named by `sha256` under `DATA_DIR/media` | Served **only** through authenticated routes, never as static files. Taken only from members, up to a size per file and a quota per member; the bot checks both before it downloads anything. Nothing deletes a stored file: `quiz-forge unused-media` lists the ones nothing refers to |
 
+If the bot task ends, the process exits with an error and the service manager
+starts a fresh one: the web app alone would look fine while nobody can vote or sign
+in. A Telegram outage isn't an end; the bot keeps trying.
+
 Telegram access (sending, `getChatMember`) sits behind traits, so tests run with
 fakes, and so does the AI provider.
 
@@ -482,8 +486,8 @@ lose a notification or double-apply a state change.
 
 **Authentication.** Web login is a **link from the bot**: `/web` in a DM sends a
 one-time link that expires in 10 minutes. Opening it creates a server-side session
-whose random id sits in a cookie (HttpOnly, Secure, SameSite=Lax). Sessions re-check
-group membership every 24 h. There are no passwords and no email. Every
+whose random id sits in a cookie (HttpOnly, Secure, SameSite=Lax). Every request
+checks group membership (§3). There are no passwords and no email. Every
 state-changing request must carry the session's CSRF token in an
 `X-CSRF-Token` header, which htmx adds from `hx-headers` on the page.
 
@@ -548,7 +552,7 @@ audit(id, at, actor_id, action, subject, data jsonb)
 |---|---|---|
 | Group | vote card | ✅/❌ inline buttons, live tally, link to web; edited in place on close |
 | Group | `/add` | Starts the DM wizard (the bot replies "check your DMs") |
-| Group | `/stats` | Counts per status/theme, top contributors |
+| Either | `/stats` | Counts per status/theme, top contributors; members only |
 | Either | `/language [code]` | Show or set the group's question language (§5.6) |
 | DM | `/add`, `/cancel` | Submission wizard |
 | DM | `/mine` | Your questions with status and open proposals |
@@ -569,6 +573,7 @@ src/
   web/              axum router, maud pages, htmx partials, print views, media
   bot/              teloxide dispatcher, wizard (pure), cards
   scheduler.rs
+  server.rs         web, bot and scheduler in one process
   agent/            provider trait, Anthropic client, prompt, result handling
 data/               yes_no.toml numbers.toml shaming.toml themes.toml stopwords/
 migrations/         *.sql (embedded); only ever add a file, and only add to the schema, so the

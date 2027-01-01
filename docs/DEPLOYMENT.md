@@ -15,7 +15,7 @@ Node. It runs comfortably on a small VPS.
    (Stop quiz-forge while you do this; only one process can poll for updates.)
 
 Everyone in the group is a member of the bank. Leaving the group ends their
-access; their questions stay.
+access within ten minutes; their questions stay.
 
 Telegram gives a group a new id when it turns it into a supergroup (for
 example when its history is made visible to new members). Membership can't be
@@ -46,6 +46,11 @@ $EDITOR .env               # token, group id, PUBLIC_BASE_URL, LISTEN, DATA_DIR
 The database is created and migrated on start. For a service, use
 `deploy/quiz-forge.service` (systemd, restarts on failure and after reboots)
 or the image from `deploy/Dockerfile`.
+
+Whatever runs it has to restart it when it exits (`Restart=always`, or
+`--restart unless-stopped` for the container): if the bot can't go on, such as
+after the token was revoked, quiz-forge exits with an error instead of serving
+the web app alone.
 
 **Keep it off the open internet except through the proxy.** The default
 `LISTEN=127.0.0.1:8090` is reachable only locally. If you run the container

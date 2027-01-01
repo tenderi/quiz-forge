@@ -8,7 +8,6 @@ use chrono::{DateTime, Duration, Utc};
 
 pub const LOGIN_TOKEN_TTL: Duration = Duration::minutes(10);
 pub const SESSION_TTL: Duration = Duration::days(30);
-pub const MEMBERSHIP_RECHECK: Duration = Duration::hours(24);
 
 /// A fresh login link token for `member`. Returns the raw token.
 pub async fn create_login_token(app: &App, member: &Member, now: DateTime<Utc>) -> Result<String> {
@@ -84,17 +83,17 @@ pub struct Session {
     pub csrf: String,
 }
 
-/// Resolves a session cookie. Re-checks group membership once a day and ends
-/// the session of someone who left.
+/// Resolves a session cookie. Every request checks group membership (Telegram
+/// is asked at most every ten minutes), and all sessions of someone who left
+/// end there.
 pub async fn session(app: &App, raw_id: &str, now: DateTime<Utc>) -> Result<Option<Session>> {
     let hash = sha256_hex(raw_id);
-    let row: Option<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT member_id, csrf, expires_at, checked_at FROM session WHERE id_hash = ?",
-    )
-    .bind(&hash)
-    .fetch_optional(&app.db)
-    .await?;
-    let Some((member_id, csrf, expires, checked)) = row else {
+    let row: Option<(i64, String, String)> =
+        sqlx::query_as("SELECT member_id, csrf, expires_at FROM session WHERE id_hash = ?")
+            .bind(&hash)
+            .fetch_optional(&app.db)
+            .await?;
+    let Some((member_id, csrf, expires)) = row else {
         return Ok(None);
     };
     if parse_ts(&expires) <= now {
@@ -102,17 +101,12 @@ pub async fn session(app: &App, raw_id: &str, now: DateTime<Utc>) -> Result<Opti
         return Ok(None);
     }
     let member = members::get(app, member_id).await?;
-    let recheck = now - parse_ts(&checked) >= MEMBERSHIP_RECHECK;
-    if recheck {
-        if !members::ensure_in_group(app, &member, now).await? {
-            logout(app, raw_id).await?;
-            return Ok(None);
-        }
-        sqlx::query("UPDATE session SET checked_at = ? WHERE id_hash = ?")
-            .bind(ts(now))
-            .bind(&hash)
+    if !members::ensure_in_group(app, &member, now).await? {
+        sqlx::query("DELETE FROM session WHERE member_id = ?")
+            .bind(member_id)
             .execute(&app.db)
             .await?;
+        return Ok(None);
     }
     sqlx::query("UPDATE session SET last_seen_at = ? WHERE id_hash = ?")
         .bind(ts(now))

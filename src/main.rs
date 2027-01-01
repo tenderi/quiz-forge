@@ -100,44 +100,7 @@ async fn serve() -> anyhow::Result<()> {
         .agent
         .enabled
         .then(|| Arc::new(Anthropic::new(cfg.agent.clone())) as Arc<dyn ReviewProvider>);
-    let listen = cfg.listen.clone();
     let app = App::new(pool, cfg, tg);
     questions::seed_themes(&app, app.now()).await?;
-
-    tokio::spawn(quiz_forge::scheduler::run(app.clone(), provider));
-    if let Some(b) = bot {
-        let app = app.clone();
-        tokio::spawn(async move {
-            if let Err(e) = quiz_forge::bot::tg::run(app, b).await {
-                tracing::error!("the bot stopped: {e:#}");
-            }
-        });
-    }
-
-    let router = quiz_forge::web::router(app);
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    if let Some(path) = listen.strip_prefix("unix:") {
-        let _ = std::fs::remove_file(path);
-        let listener =
-            tokio::net::UnixListener::bind(path).with_context(|| format!("binding {path}"))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-        }
-        tracing::info!("web app on unix:{path}");
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown)
-            .await?;
-    } else {
-        let listener = tokio::net::TcpListener::bind(&listen)
-            .await
-            .with_context(|| format!("binding {listen}"))?;
-        tracing::info!("web app on http://{}", listener.local_addr()?);
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown)
-            .await?;
-    }
-    Ok(())
+    quiz_forge::server::run(app, bot, provider).await
 }

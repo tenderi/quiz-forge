@@ -4,10 +4,11 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use chrono::Duration;
 use common::*;
 use http_body_util::BodyExt;
 use quiz_forge::service::members::Member;
-use quiz_forge::service::{App, auth, questions, quizzes};
+use quiz_forge::service::{App, TgError, auth, questions, quizzes};
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -411,9 +412,64 @@ async fn non_members_cannot_submit() {
     let res = c
         .post_multipart("/questions", &q_fields("Pisin joki?", "Niili"), &[PNG])
         .await;
-    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
     assert!(!h.app.cfg.media_dir().exists());
+}
+
+#[tokio::test]
+async fn leaving_the_group_ends_every_session_within_minutes() {
+    let mut h = h().await;
+    fixed_clock(&mut h);
+    let a = h.member(1, "Aino").await;
+    let b = h.member(2, "Bo").await;
+    let mut phone = login(&h, &a).await;
+    let mut laptop = login(&h, &a).await;
+    let mut other = login(&h, &b).await;
+    h.submitted(&b, text("Pisin joki?", "Niili")).await;
+    h.tg.non_members.lock().unwrap().push(1);
+    h.tick(Duration::minutes(10));
+    fixed_clock(&mut h);
+    for c in [&mut phone, &mut laptop, &mut other] {
+        c.app = h.app.clone();
+    }
+    for path in ["/", "/questions/1", "/quizzes", "/media/1", "/settings"] {
+        let res = phone.get(path).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(res.header("location"), "/login", "{path}");
+    }
+    for path in ["/questions/1/notes", "/settings", "/themes", "/templates"] {
+        let form = [("body", "x"), ("language", "en"), ("name", "x")];
+        let res = laptop.post_form(path, &form).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(h.count("SELECT count(*) FROM note").await, 0);
+    assert_eq!(
+        h.count("SELECT count(*) FROM session WHERE member_id = 1")
+            .await,
+        0
+    );
+    assert_eq!(other.get("/questions/1").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_long_outage_pauses_the_web_app_without_signing_out() {
+    let mut h = h().await;
+    fixed_clock(&mut h);
+    let a = h.member(1, "Aino").await;
+    let mut c = login(&h, &a).await;
+    *h.tg.membership_error.lock().unwrap() = Some(TgError::Transient("down".into()));
+    for (hours, status) in [(23, StatusCode::OK), (2, StatusCode::SERVICE_UNAVAILABLE)] {
+        h.tick(Duration::hours(hours));
+        fixed_clock(&mut h);
+        c.app = h.app.clone();
+        assert_eq!(c.get("/questions").await.status, status);
+    }
+    *h.tg.membership_error.lock().unwrap() = None;
+    h.tick(Duration::minutes(2));
+    fixed_clock(&mut h);
+    c.app = h.app.clone();
+    assert_eq!(c.get("/questions").await.status, StatusCode::OK);
 }
 
 #[tokio::test]

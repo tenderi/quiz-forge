@@ -4,12 +4,14 @@ mod common;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::any};
 use common::*;
 use quiz_forge::bot::tg::{self, TeloxideTelegram};
 use quiz_forge::bot::{Chat, From, on_callback, on_text};
-use quiz_forge::service::App;
+use quiz_forge::server;
+use quiz_forge::service::{App, OutMessage, Telegram, TgError};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -27,6 +29,7 @@ struct Api {
     calls: Vec<String>,
     /// Size of every file the bot downloads, whatever was announced.
     file_bytes: usize,
+    refuse_token: bool,
 }
 
 type Shared = Arc<Mutex<Api>>;
@@ -49,6 +52,10 @@ async fn answer(State(api): State<Shared>, Path(path): Path<String>, body: Strin
     if method != "getupdates" {
         let text = args["text"].as_str().unwrap_or_default();
         api.lock().unwrap().calls.push(format!("{method} {text}"));
+    }
+    if api.lock().unwrap().refuse_token {
+        let no = json!({"ok": false, "error_code": 401, "description": "Unauthorized"});
+        return (StatusCode::UNAUTHORIZED, Json(no)).into_response();
     }
     let user = |id: &Value| json!({"id": id, "is_bot": false, "first_name": "U"});
     let result = match method.as_str() {
@@ -104,22 +111,29 @@ fn audio(n: i64, from: i64, announced: usize) -> Value {
     )
 }
 
-/// Runs the real bot loop against the stand-in until it has sent `replies`
-/// messages, and returns what it called.
-async fn run(h: &H, file_bytes: usize, updates: Vec<Value>, replies: usize) -> Vec<String> {
+/// Serves the stand-in and returns a bot that talks to it.
+async fn serve(api: Api) -> (Shared, teloxide::Bot) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let api: Shared = Arc::new(Mutex::new(Api {
-        updates: updates.into(),
-        file_bytes,
-        ..Default::default()
-    }));
+    let api: Shared = Arc::new(Mutex::new(api));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = Router::new()
         .route("/{*path}", any(answer))
         .with_state(api.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let bot = teloxide::Bot::new("1:fake").set_api_url(url.parse().unwrap());
+    (api, bot)
+}
+
+/// Runs the real bot loop against the stand-in until it has sent `replies`
+/// messages, and returns what it called.
+async fn run(h: &H, file_bytes: usize, updates: Vec<Value>, replies: usize) -> Vec<String> {
+    let (api, bot) = serve(Api {
+        updates: updates.into(),
+        file_bytes,
+        ..Default::default()
+    })
+    .await;
     let mut app: App = h.app.clone();
     app.tg = Arc::new(TeloxideTelegram { bot: bot.clone() });
     let now = h.now;
@@ -139,7 +153,6 @@ async fn run(h: &H, file_bytes: usize, updates: Vec<Value>, replies: usize) -> V
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     task.abort();
-    server.abort();
     let calls = api.lock().unwrap().calls.clone();
     assert!(sent() >= replies, "too few replies: {calls:?}");
     calls
@@ -197,4 +210,88 @@ async fn files_over_the_size_limit_are_not_kept() {
     let calls = run(&h, 50 * SONG, vec![audio(1, MEMBER, SONG)], 1).await;
     assert!(calls.iter().any(|c| c.contains("larger than")), "{calls:?}");
     assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
+}
+
+/// A bug that only shows when a message goes out.
+struct Broken;
+
+#[async_trait::async_trait]
+impl Telegram for Broken {
+    async fn send(&self, _: i64, _: &OutMessage) -> Result<i64, TgError> {
+        panic!("a bug in the bot")
+    }
+    async fn edit(&self, _: i64, _: i64, _: &OutMessage) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn is_member(&self, _: i64, _: i64) -> Result<bool, TgError> {
+        Ok(true)
+    }
+}
+
+async fn healthz(socket: &std::path::Path) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::UnixStream::connect(socket).await?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).await?;
+    Ok(out)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_ends_when_the_bot_does() {
+    let h = h().await;
+    let socket = h.dir.path().join("web.sock");
+    let (api, bot) = serve(Api::default()).await;
+    let mut cfg = (*h.app.cfg).clone();
+    cfg.listen = format!("unix:{}", socket.display());
+    let app = App::new(h.app.db.clone(), cfg, Arc::new(Broken));
+    let task = tokio::spawn(server::run(app, Some(bot), None));
+    let mut up = String::new();
+    for _ in 0..400 {
+        if let Ok(r) = healthz(&socket).await {
+            up = r;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(up.starts_with("HTTP/1.1 200"), "{up}");
+    assert!(!task.is_finished());
+
+    let help = |n| message(n, MEMBER, json!({"text": "/help"}));
+    api.lock().unwrap().updates.extend([help(1), help(2)]);
+    let ended = tokio::time::timeout(Duration::from_secs(30), task).await;
+    let e = ended.expect("still running").unwrap().unwrap_err();
+    assert!(e.to_string().contains("the bot stopped"), "{e:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_token_is_an_error_at_start() {
+    let h = h().await;
+    let (_, bot) = serve(Api {
+        refuse_token: true,
+        ..Default::default()
+    })
+    .await;
+    let started = server::run(h.app.clone(), Some(bot), None);
+    let e = tokio::time::timeout(Duration::from_secs(30), started)
+        .await
+        .expect("still trying")
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("Invalid bot token"), "{e:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn odd_button_data_gets_an_answer() {
+    let h = h().await;
+    let press = |n: i64, data: &str| {
+        json!({"update_id": n, "callback_query": {
+            "id": n.to_string(), "chat_instance": "1", "data": data,
+            "from": {"id": MEMBER, "is_bot": false, "first_name": "U"}
+        }})
+    };
+    let help = message(9, MEMBER, json!({"text": "/help"}));
+    let updates = vec![press(1, "w"), press(2, ""), press(3, "wä"), help];
+    let calls = run(&h, 0, updates, 1).await;
+    assert_eq!(count(&calls, "answercallbackquery"), 3, "{calls:?}");
 }
