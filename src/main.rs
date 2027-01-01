@@ -1,4 +1,4 @@
-//! quiz-forge: serve | migrate | backup | check-config. See docs/DESIGN.md.
+//! quiz-forge: serve | migrate | backup | unused-media | check-config. See docs/DESIGN.md.
 
 use anyhow::Context;
 use quiz_forge::agent::{ReviewProvider, anthropic::Anthropic};
@@ -7,7 +7,8 @@ use quiz_forge::service::telegram::FakeTelegram;
 use quiz_forge::service::{App, Telegram, questions};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: quiz-forge [serve | migrate | backup <dir> | check-config | --version]
+const USAGE: &str =
+    "usage: quiz-forge [serve | migrate | backup <dir> | unused-media | check-config | --version]
 
 Configuration comes from the environment, or a .env file in the working
 directory. See .env.example.";
@@ -45,6 +46,13 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
             println!("{out}");
+            Ok(())
+        }
+        "unused-media" => {
+            let cfg = Config::from_env()?;
+            let pool = quiz_forge::db::open_read_only(&cfg.db_path()).await?;
+            let report = quiz_forge::unused_media::report(&pool, &cfg.media_dir()).await?;
+            println!("{report}");
             Ok(())
         }
         "check-config" => {

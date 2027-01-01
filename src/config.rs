@@ -41,6 +41,8 @@ pub struct Config {
     pub vote: VoteConfig,
     pub media_max_image_bytes: u64,
     pub media_max_audio_bytes: u64,
+    /// All the files one member may store.
+    pub media_quota_bytes: u64,
     pub agent: AgentConfig,
 }
 
@@ -57,6 +59,7 @@ impl Config {
             vote: VoteConfig::default(),
             media_max_image_bytes: 5 * 1024 * 1024,
             media_max_audio_bytes: 20 * 1024 * 1024,
+            media_quota_bytes: 500 * 1024 * 1024,
             agent: AgentConfig::default(),
         }
     }
@@ -130,6 +133,7 @@ impl Config {
             },
             media_max_image_bytes: num("MEDIA_MAX_IMAGE_MB", 5)? * 1024 * 1024,
             media_max_audio_bytes: num("MEDIA_MAX_AUDIO_MB", 20)? * 1024 * 1024,
+            media_quota_bytes: num("MEDIA_QUOTA_MB", 500)? * 1024 * 1024,
             agent,
         })
     }
@@ -183,6 +187,7 @@ mod tests {
         assert_eq!(c.media_dir(), PathBuf::from("./var/media"));
         assert!(!c.agent.enabled);
         assert_eq!(c.media_max_image_bytes, 5 * 1024 * 1024);
+        assert_eq!(c.media_quota_bytes, 500 * 1024 * 1024);
     }
 
     #[test]
@@ -196,6 +201,7 @@ mod tests {
             ("ANTHROPIC_API_KEY", "k"),
             ("AGENT_MAX_COST_USD_PER_RUN", "0.5"),
             ("AGENT_SEND_MEDIA", "1"),
+            ("MEDIA_QUOTA_MB", "2000"),
         ])
         .unwrap();
         assert_eq!(c.vote.window, chrono::Duration::hours(48));
@@ -204,6 +210,7 @@ mod tests {
         assert!(c.agent.enabled && c.agent.send_media);
         assert_eq!(c.agent.max_cost_usd_per_run, 0.5);
         assert!(!c.https());
+        assert_eq!(c.media_quota_bytes, 2000 * 1024 * 1024);
 
         assert!(cfg(&[("TELEGRAM_GROUP_ID", "x")]).is_err());
         assert!(cfg(&[("TELEGRAM_GROUP_ID", "1"), ("VOTE_WINDOW_HOURS", "0")]).is_err());

@@ -409,9 +409,11 @@ async fn non_members_cannot_submit() {
         .await
         .unwrap();
     let res = c
-        .post_multipart("/questions", &q_fields("Pisin joki?", "Niili"), &[])
+        .post_multipart("/questions", &q_fields("Pisin joki?", "Niili"), &[PNG])
         .await;
     assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
+    assert!(!h.app.cfg.media_dir().exists());
 }
 
 #[tokio::test]
@@ -609,6 +611,24 @@ async fn form_problems_keep_the_form() {
     assert!(res.body.contains("max 4 MB in one go"), "{}", res.body);
     assert!(!res.body.contains("<html"));
     assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
+}
+
+#[tokio::test]
+async fn a_full_quota_is_explained_in_the_form() {
+    let mut h = h_with(|c| c.media_quota_bytes = PNG.len() as u64).await;
+    fixed_clock(&mut h);
+    let a = h.member(1, "Aino").await;
+    let c = login(&h, &a).await;
+    let mut f = q_fields("Kuka on kuvassa?", "Sibelius");
+    f[0] = ("kind", "image");
+    let other = [PNG, &[0]].concat();
+    let res = c.post_multipart("/questions", &f, &[PNG, &other]).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.header("hx-retarget"), "#feedback");
+    assert!(res.body.contains("no room"), "{}", res.body);
+    // with only the one that fits, it goes through
+    let res = c.post_multipart("/questions", &f, &[PNG]).await;
+    assert!(res.header("hx-redirect").starts_with("/questions/1"));
 }
 
 #[tokio::test]

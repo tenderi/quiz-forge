@@ -4,10 +4,10 @@
 mod common;
 
 use common::*;
-use quiz_forge::bot::{self, Chat, From, on_callback, on_media, on_text};
+use quiz_forge::bot::{self, Chat, From, Offer, on_callback, on_media, on_text};
 use quiz_forge::domain::model::MediaKind;
+use quiz_forge::service::questions;
 use quiz_forge::service::telegram::Button;
-use quiz_forge::service::{media, questions};
 
 const BOT: &str = "quizbot";
 
@@ -31,6 +31,26 @@ async fn say(h: &H, chat: Chat, from: &From, t: &str) -> Vec<(i64, String)> {
 
 async fn press(h: &H, from: &From, data: &str) -> bot::CallbackReply {
     on_callback(&h.app, from, data, h.now).await.unwrap()
+}
+
+const PICTURE: Offer = Offer {
+    kind: MediaKind::Image,
+    bytes: Some(PNG.len() as u64),
+};
+
+/// Sends a picture that downloads without trouble.
+async fn send_picture(h: &H, from: &From, bytes: &[u8]) -> String {
+    let r = on_media(&h.app, from, PICTURE, async { Ok(bytes.to_vec()) }, h.now)
+        .await
+        .unwrap();
+    r[0].1.html.clone()
+}
+
+/// Offers a file that must not be fetched.
+async fn offer_only(h: &H, from: &From, offer: Offer) -> String {
+    let fetch = async { panic!("the file was downloaded") };
+    let r = on_media(&h.app, from, offer, fetch, h.now).await.unwrap();
+    r[0].1.html.clone()
 }
 
 fn last_text(sends: &[(i64, String)]) -> &str {
@@ -158,11 +178,7 @@ async fn wizard_with_pictures() {
     press(&h, &a, "w:kind:image").await;
     say(&h, Chat::Private, &a, "Kuka on kuvassa?").await;
     say(&h, Chat::Private, &a, "Sibelius").await;
-    let m = media::store(&h.app, PNG, 1, h.now).await.unwrap();
-    let r = on_media(&h.app, &a, m.id, MediaKind::Image, h.now)
-        .await
-        .unwrap();
-    assert!(r[0].1.html.contains("Got 1"));
+    assert!(send_picture(&h, &a, PNG).await.contains("Got 1"));
     press(&h, &a, "w:media_done").await;
     press(&h, &a, "w:diff:3").await;
     let themes = questions::themes(&h.app).await.unwrap();
@@ -192,12 +208,7 @@ async fn wizard_posts_an_image_set() {
     press(&h, &a, "w:set:image").await;
     say(&h, Chat::Private, &a, "Nimeä säveltäjät").await;
     for i in 0..3u8 {
-        let m = media::store(&h.app, &[PNG, &[i]].concat(), 1, h.now)
-            .await
-            .unwrap();
-        on_media(&h.app, &a, m.id, MediaKind::Image, h.now)
-            .await
-            .unwrap();
+        send_picture(&h, &a, &[PNG, &[i]].concat()).await;
     }
     press(&h, &a, "w:media_done").await;
     say(&h, Chat::Private, &a, "Sibelius\nMerikanto\nSaariaho").await;
@@ -324,10 +335,53 @@ async fn outsiders_are_turned_away() {
             .toast
             .contains("Only members")
     );
-    let r = on_media(&h.app, &x, 1, MediaKind::Image, h.now)
+    assert!(offer_only(&h, &x, PICTURE).await.contains("not in it"));
+}
+
+#[tokio::test]
+async fn files_are_fetched_only_when_there_is_a_use_and_room_for_them() {
+    let h = h_with(|c| c.media_quota_bytes = 2 * PNG.len() as u64).await;
+    let a = user(1, "Aino");
+    let r = offer_only(&h, &a, PICTURE).await;
+    assert!(r.contains("Send /add"), "no open form: {r}");
+
+    say(&h, Chat::Private, &a, "/add").await;
+    press(&h, &a, "w:kind:image").await;
+    say(&h, Chat::Private, &a, "Kuka on kuvassa?").await;
+    say(&h, Chat::Private, &a, "Sibelius").await;
+    let huge = Offer {
+        kind: MediaKind::Image,
+        bytes: Some(h.app.cfg.media_max_image_bytes + 1),
+    };
+    assert!(offer_only(&h, &a, huge).await.contains("max 5 MB"));
+
+    for i in 0..2u8 {
+        let mut png = PNG.to_vec();
+        png[10] = i;
+        assert!(send_picture(&h, &a, &png).await.contains("Got"));
+    }
+    let r = offer_only(&h, &a, PICTURE).await;
+    assert!(r.contains("no room"), "{r}");
+    // A size Telegram didn't mention, or got wrong, is caught when storing.
+    let unsaid = Offer {
+        bytes: None,
+        ..PICTURE
+    };
+    let r = on_media(&h.app, &a, unsaid, async { Ok(PNG.to_vec()) }, h.now)
         .await
         .unwrap();
-    assert!(r[0].1.html.contains("not in it"));
+    assert!(r[0].1.html.contains("no room"));
+    let r = on_media(
+        &h.app,
+        &a,
+        unsaid,
+        async { anyhow::bail!("<timeout>") },
+        h.now,
+    )
+    .await
+    .unwrap();
+    assert!(r[0].1.html.contains("&lt;timeout&gt;"));
+    assert_eq!(h.count("SELECT count(*) FROM media").await, 2);
 }
 
 #[tokio::test]

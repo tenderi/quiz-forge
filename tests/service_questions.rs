@@ -343,6 +343,41 @@ async fn image_question_posts_media_before_card() {
 }
 
 #[tokio::test]
+async fn each_member_has_a_media_quota() {
+    let h = h_with(|c| c.media_quota_bytes = 3 * PNG.len() as u64).await;
+    let a = h.member(1, "A").await;
+    let b = h.member(2, "B").await;
+    let png = |i: u8| [&PNG[..10], &[i]].concat();
+    for i in 0..3 {
+        media::store(&h.app, &png(i), a.id, h.now).await.unwrap();
+    }
+    let e = media::store(&h.app, &png(3), a.id, h.now)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("no room"), "{e}");
+    assert_eq!(h.count("SELECT count(*) FROM media").await, 3);
+    // what's stored already can be used again, by anyone
+    media::store(&h.app, &png(0), a.id, h.now).await.unwrap();
+    media::store(&h.app, &png(0), b.id, h.now).await.unwrap();
+    // and the others have their own room
+    for i in 3..6 {
+        media::store(&h.app, &png(i), b.id, h.now).await.unwrap();
+    }
+    assert!(media::store(&h.app, &png(6), b.id, h.now).await.is_err());
+}
+
+#[tokio::test]
+async fn only_members_can_store_files() {
+    let h = h().await;
+    let x = h.member(9, "Outsider").await;
+    h.tg.non_members.lock().unwrap().push(9);
+    let e = media::store(&h.app, PNG, x.id, h.now).await.unwrap_err();
+    assert!(matches!(e, AppError::Forbidden(_)), "{e}");
+    assert_eq!(h.count("SELECT count(*) FROM media").await, 0);
+    assert!(!h.app.cfg.media_dir().exists());
+}
+
+#[tokio::test]
 async fn author_edit_during_voting_reopens_on_material_change_only() {
     let h = h().await;
     let a = h.member(1, "A").await;

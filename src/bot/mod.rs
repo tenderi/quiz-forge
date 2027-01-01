@@ -10,7 +10,9 @@ use crate::domain::model::MediaKind;
 use crate::domain::voting::{Outcome, Vote};
 use crate::service::members::{self, Member};
 use crate::service::questions::{self, DecideOutcome, SubmitOutcome};
-use crate::service::{App, AppError, Button, OutMessage, Result, auth, cards, esc, settings};
+use crate::service::{
+    App, AppError, Button, OutMessage, Result, auth, cards, esc, media, settings,
+};
 use chrono::{DateTime, Utc};
 use wizard::{Action, Input, Wizard};
 
@@ -45,6 +47,8 @@ pub const HELP: &str = "<b>quiz-forge</b> collects quiz questions for this group
 /stats — the bank in numbers\n\
 /language [code] — show or set the group's question language\n\
 /cancel — stop the current /add";
+
+const NO_WIZARD: &str = "Send /add to submit a question, or /help.";
 
 /// The `/` menu Telegram shows, registered at startup. A test keeps it in step
 /// with [`HELP`].
@@ -140,10 +144,7 @@ async fn start_wizard(app: &App, m: &Member, now: DateTime<Utc>) -> Result<OutMe
 
 async fn wizard_input(app: &App, m: &Member, input: Input, now: DateTime<Utc>) -> Result<Sends> {
     let Some(w) = load_wizard(app, m.id).await? else {
-        return Ok(vec![text(
-            m.telegram_id.unwrap_or_default(),
-            "Send /add to submit a question, or /help.",
-        )]);
+        return Ok(vec![text(m.telegram_id.unwrap_or_default(), NO_WIZARD)]);
     };
     let chat = m.telegram_id.unwrap_or_default();
     let themes = questions::themes(app).await?;
@@ -237,19 +238,55 @@ pub async fn on_text(
     wizard_input(app, &m, Input::Text(t.to_string()), now).await
 }
 
-/// A photo, audio file or voice note in a private chat, already stored.
+/// A photo, audio file or voice note someone sent in a private chat, as
+/// Telegram describes it. Nothing has been downloaded yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    pub kind: MediaKind,
+    /// Telegram nearly always says; the download is capped either way.
+    pub bytes: Option<u64>,
+}
+
+/// A file in a private chat. `download` is a future, so it does nothing until
+/// it's awaited: only for a member with an open form, and only when the file
+/// fits.
 pub async fn on_media(
     app: &App,
     from: &From,
-    media_id: i64,
-    kind: MediaKind,
+    offer: Offer,
+    download: impl Future<Output = anyhow::Result<Vec<u8>>> + Send,
     now: DateTime<Utc>,
 ) -> Result<Sends> {
     let m = match gate(app, from, now).await? {
         Ok(m) => m,
         Err(refusal) => return Ok(refusal),
     };
-    wizard_input(app, &m, Input::Media { media_id, kind }, now).await
+    if load_wizard(app, m.id).await?.is_none() {
+        return Ok(vec![text(from.id, NO_WIZARD)]);
+    }
+    let cant = |why: &str| {
+        Ok(vec![text(
+            from.id,
+            format!("Couldn't take that file: {}", esc(why)),
+        )])
+    };
+    match media::check_offer(app, m.id, offer.kind, offer.bytes.unwrap_or(0)).await {
+        Err(AppError::Invalid(why)) => return cant(&why),
+        r => r?,
+    }
+    let bytes = match download.await {
+        Ok(b) => b,
+        Err(e) => return cant(&e.to_string()),
+    };
+    let stored = match media::store(app, &bytes, m.id, now).await {
+        Err(AppError::Invalid(why)) => return cant(&why),
+        r => r?,
+    };
+    let input = Input::Media {
+        media_id: stored.id,
+        kind: stored.media_kind(),
+    };
+    wizard_input(app, &m, input, now).await
 }
 
 #[allow(clippy::too_many_arguments)]
