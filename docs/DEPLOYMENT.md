@@ -17,6 +17,12 @@ Node. It runs comfortably on a small VPS.
 Everyone in the group is a member of the bank. Leaving the group ends their
 access; their questions stay.
 
+Telegram gives a group a new id when it turns it into a supergroup (for
+example when its history is made visible to new members). Membership can't be
+checked with the old id, so the bot answers that Telegram isn't answering, and
+the log says `set TELEGRAM_GROUP_ID=` with the new id. Put that in `.env` and
+restart.
+
 ## 2. The binary
 
 Either download the `quiz-forge-x86_64-linux-musl` artifact from the

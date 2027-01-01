@@ -64,7 +64,9 @@ author is the only one with special rights, and only over their own question.
 Membership is checked against Telegram with `getChatMember` on the configured group:
 on every bot interaction (cached for 10 min), and again when the web session is
 created and refreshed. Leaving the group removes access, but authorship and history
-stay.
+stay. Someone new counts as outside until Telegram has confirmed them. When
+Telegram doesn't answer, a membership it confirmed within the last 24 hours stands;
+everyone else is asked to try again in a minute.
 
 **Orphaned questions.** If an author leaves the group, any member can accept or
 decline proposals on that question, provided they aren't the proposer.
@@ -507,7 +509,7 @@ SQLite types: ids are `INTEGER PRIMARY KEY`, timestamps are RFC 3339 UTC `TEXT`,
 and `[]`/`jsonb` columns below are JSON in `TEXT`.
 
 ```
-member(id, telegram_id UNIQUE, display_name, kind[human|agent], in_group, joined_at, left_at)
+member(id, telegram_id UNIQUE, display_name, kind[human|agent], in_group, checked_at, check_failed_at)
 theme(id, name UNIQUE, created_by)
 question(id, author_id, status, vote_round, current_version_id, last_reviewed_version_id, created_at)
 question_version(id, question_id, n, created_by, created_at, reason, parent_id,
@@ -569,7 +571,8 @@ src/
   scheduler.rs
   agent/            provider trait, Anthropic client, prompt, result handling
 data/               yes_no.toml numbers.toml shaming.toml themes.toml stopwords/
-migrations/         *.sql (embedded)
+migrations/         *.sql (embedded); only ever add a file, and only add to the schema, so the
+                    previous release still runs on the result
 static/             htmx.min.js, app.css (embedded)
 deploy/             quiz-forge.service, Dockerfile, Caddyfile.example
 tests/              service, web and bot integration tests (in-memory SQLite)

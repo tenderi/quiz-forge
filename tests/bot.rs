@@ -7,7 +7,7 @@ use common::*;
 use quiz_forge::bot::{self, Chat, From, Offer, on_callback, on_media, on_text};
 use quiz_forge::domain::model::MediaKind;
 use quiz_forge::service::questions;
-use quiz_forge::service::telegram::Button;
+use quiz_forge::service::telegram::{Button, TgError};
 
 const BOT: &str = "quizbot";
 
@@ -336,6 +336,25 @@ async fn outsiders_are_turned_away() {
             .contains("Only members")
     );
     assert!(offer_only(&h, &x, PICTURE).await.contains("not in it"));
+}
+
+#[tokio::test]
+async fn nobody_new_gets_in_while_telegram_cannot_be_asked() {
+    let h = h().await;
+    let known = h.member(1, "Aino").await;
+    *h.tg.membership_error.lock().unwrap() = Some(TgError::Transient("timeout".into()));
+    let x = user(9, "New");
+    for cmd in ["/add", "/mine", "/inbox", "/web", "/random", "/start", "hi"] {
+        let r = say(&h, Chat::Private, &x, cmd).await;
+        assert_eq!(r.len(), 1);
+        assert!(last_text(&r).contains("Try again in a minute"), "{cmd}");
+    }
+    assert!(press(&h, &x, "v:1:1:y").await.toast.contains("Try again"));
+    assert!(offer_only(&h, &x, PICTURE).await.contains("Try again"));
+    assert_eq!(h.count("SELECT count(*) FROM login_token").await, 0);
+    // A member Telegram confirmed a moment ago notices nothing.
+    let a = user(known.telegram_id.unwrap(), "Aino");
+    assert!(last_text(&say(&h, Chat::Private, &a, "/web").await).contains("/login/"));
 }
 
 #[tokio::test]

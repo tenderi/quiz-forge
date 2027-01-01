@@ -61,6 +61,9 @@ pub enum AppError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
+    /// Something outside isn't answering; worth trying again.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("the question breaks the house rules")]
     Rules(RuleReport),
     #[error(transparent)]

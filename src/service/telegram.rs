@@ -70,6 +70,10 @@ pub struct FakeTelegram {
     pub sent: Mutex<Vec<(i64, OutMessage)>>,
     pub edited: Mutex<Vec<(i64, i64, OutMessage)>>,
     pub non_members: Mutex<Vec<i64>>,
+    /// Set: membership questions fail with this.
+    pub membership_error: Mutex<Option<TgError>>,
+    /// Whose membership was asked about, in order.
+    pub membership_asked: Mutex<Vec<i64>>,
     pub fail_next: Mutex<Vec<TgError>>,
 }
 
@@ -107,6 +111,10 @@ impl Telegram for FakeTelegram {
     }
 
     async fn is_member(&self, _chat_id: i64, user_id: i64) -> Result<bool, TgError> {
+        self.membership_asked.lock().unwrap().push(user_id);
+        if let Some(e) = self.membership_error.lock().unwrap().clone() {
+            return Err(e);
+        }
         Ok(!self.non_members.lock().unwrap().contains(&user_id))
     }
 }
